@@ -17,6 +17,8 @@
  * for), then the constellations users can actually name, then the grab-bag.
  */
 
+import { indiaMissionLabel, isIndianSatellite } from './indiaSatellites.js';
+
 /**
  * Class registry. `label` is the card/legend token, `color` the point color,
  * `blurb` the plain-language gloss for the legend tooltip.
@@ -49,6 +51,18 @@ export const SATELLITE_CLASSES = Object.freeze({
     color: '#c89bff',
     blurb: 'Geostationary belt — comms and weather, fixed over the equator',
   }),
+  isro: Object.freeze({
+    label: 'ISRO',
+    // Bright green. India's fleet is an OPERATOR class, not an orbit class, so
+    // it has to read as its own thing against the four orbit/function classes
+    // around it. Green is the one hue family the app has not spent: amber
+    // (#FFB800) is the reserved known-military convention, cyan is NAV, violet
+    // is GEO. Rec.601 luma ~0.80 places it in the gap between STATION (~0.96)
+    // and NAV/VISUAL (~0.70), so the NVG/FLIR shaders that collapse the scene
+    // to one channel still separate it.
+    color: '#7dff8f',
+    blurb: 'Indian fleet — ISRO comms, NavIC, Earth observation and science',
+  }),
   visual: Object.freeze({
     label: 'VISUAL',
     // Muted blue-gray. This is the catch-all bucket, so it gives up the bright
@@ -69,7 +83,7 @@ export const SATELLITE_CLASSES = Object.freeze({
 });
 
 /** Legend/report order for the classes above. */
-export const SATELLITE_CLASS_ORDER = Object.freeze(['station', 'nav', 'geo', 'visual', 'comms']);
+export const SATELLITE_CLASS_ORDER = Object.freeze(['station', 'nav', 'geo', 'isro', 'visual', 'comms']);
 
 /**
  * CelesTrak group tag → { class, subtype }. Subtype names the specific
@@ -83,6 +97,12 @@ const GROUP_CLASS = Object.freeze({
   glonass: Object.freeze({ klass: 'nav', subtype: 'GLONASS' }),
   galileo: Object.freeze({ klass: 'nav', subtype: 'GALILEO' }),
   geo: Object.freeze({ klass: 'geo', subtype: null }),
+  // Earth-observation birds. Filed under the catch-all class rather than
+  // getting one of their own: the group is carried for its Indian members
+  // (which classify by operator before they ever reach this table), and its
+  // remainder — Landsat, Sentinel, and friends — is exactly the "notable but
+  // uncategorised" bucket VISUAL already means.
+  resource: Object.freeze({ klass: 'visual', subtype: null }),
   dense: Object.freeze({ klass: 'comms', subtype: 'STARLINK' }),
 });
 
@@ -102,21 +122,33 @@ const ISS_CLASS = Object.freeze({ klass: 'station', subtype: 'ISS' });
  * ONLY place the ISS special case lives; the label and the legend tally both
  * route through here so they can never disagree about what the ISS is.
  * @param {string|undefined|null} group CelesTrak group tag (see GROUP_CLASS).
- * @param {{ isIss?: boolean }} [options] Whether this satellite is the ISS.
+ * @param {{ isIss?: boolean, name?: string|null, noradId?: number|null }} [options]
+ *   Identity hints. `isIss` marks the station; `name`/`noradId` let the Indian
+ *   fleet be recognised, which no CelesTrak group encodes.
  * @returns {{ klass: string, subtype: string|null }} Class key and subtype.
  */
-export function satelliteClassOf(group, { isIss = false } = {}) {
+export function satelliteClassOf(group, { isIss = false, name = null, noradId = null } = {}) {
   if (isIss) return ISS_CLASS;
+  // Operator identity beats the source group. An INSAT arrives tagged `geo`
+  // and a NavIC bird could arrive in any navigation feed; both are Indian
+  // first as far as the operator reading the screen is concerned. Same
+  // precedence shape as the ISS rule above, for the same reason: the group a
+  // satellite happened to be ingested from is not its identity.
+  if (isIndianSatellite(name, noradId)) {
+    return { klass: 'isro', subtype: indiaMissionLabel(name, noradId) };
+  }
   return GROUP_CLASS[group] || FALLBACK;
 }
 
 /**
  * Point color for a catalog group, as a CSS hex string.
  * @param {string|undefined|null} group CelesTrak group tag.
+ * @param {{ isIss?: boolean, name?: string|null, noradId?: number|null }} [options]
+ *   Identity hints, as satelliteClassOf.
  * @returns {string} CSS hex color.
  */
-export function satelliteClassColor(group) {
-  return SATELLITE_CLASSES[satelliteClassOf(group).klass].color;
+export function satelliteClassColor(group, options = {}) {
+  return SATELLITE_CLASSES[satelliteClassOf(group, options).klass].color;
 }
 
 /**
@@ -128,11 +160,12 @@ export function satelliteClassColor(group) {
  * The ISS is always a STATION regardless of which group ingested it — see
  * satelliteClassOf, which owns that rule for every consumer.
  * @param {string|undefined|null} group CelesTrak group tag.
- * @param {{ isIss?: boolean }} [options] Whether this is the ISS.
+ * @param {{ isIss?: boolean, name?: string|null, noradId?: number|null }} [options]
+ *   Identity hints, as satelliteClassOf.
  * @returns {string} Display label.
  */
-export function satelliteClassLabel(group, { isIss = false } = {}) {
-  const { klass, subtype } = satelliteClassOf(group, { isIss });
+export function satelliteClassLabel(group, options = {}) {
+  const { klass, subtype } = satelliteClassOf(group, options);
   const base = SATELLITE_CLASSES[klass].label;
   return subtype ? `${base} · ${subtype}` : base;
 }
@@ -151,7 +184,11 @@ export function tallySatelliteClasses(entries) {
   const counts = Object.create(null);
   for (const entry of entries || []) {
     const descriptor = entry && typeof entry === 'object' ? entry : { group: entry };
-    const { klass } = satelliteClassOf(descriptor.group, { isIss: descriptor.isIss });
+    const { klass } = satelliteClassOf(descriptor.group, {
+      isIss: descriptor.isIss,
+      name: descriptor.name,
+      noradId: descriptor.noradId,
+    });
     counts[klass] = (counts[klass] || 0) + 1;
   }
   return counts;

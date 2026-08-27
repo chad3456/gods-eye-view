@@ -207,7 +207,7 @@ Thirteen live layers. **Ten of them need nothing at all** — no key, no account
 | ✈️ **Live Flights** | Thousands of live aircraft + route history | OpenSky + adsb.lol | 🟢 (🟡 optional for more polling credits) |
 | 🎖️ **Military Flights** | ADS-B military traffic in amber | adsb.lol | 🟢 |
 | 🚢 **Live Vessels** | Thousands of ships worldwide | AISStream | 🟡 |
-| 🛰️ **Satellites** | A roughly 840-object core catalog, color-coded by class with a live legend — the **DENSE** chip drops in the whole Starlink shell | CelesTrak | 🟢 |
+| 🛰️ **Satellites** | A roughly 840-object core catalog, color-coded by class with a live legend — including an **ISRO** class for the Indian fleet — and the **DENSE** chip drops in the whole Starlink shell | CelesTrak | 🟢 |
 | 🌍 **Earthquakes** | Global seismic activity, last 24h | USGS | 🟢 |
 | 🚗 **Traffic** | Live congestion driving per-vehicle flow at street level — dive below ~8 km and the dots color to real jams. Keyless it's an approximate simulation | TomTom + OSM | 🟢 (🟡 TomTom makes it real — get one) |
 | 📹 **CCTV Mesh** | ~800 public cameras projected *into* the 3D space — Austin · California (Caltrans) · London (TfL). Positions are published; poses are estimated priors **you calibrate by dragging a gizmo on the camera itself** | City APIs | 🟢 |
@@ -221,11 +221,35 @@ Thirteen live layers. **Ten of them need nothing at all** — no key, no account
 
 *The Space Missions layer replaying a Falcon 9 ascent — labeled `RECONSTRUCTED ESTIMATE`, scrubbable 0.25×–4×.*
 
-**Also on the globe:** neighborhood overlays · an optional cockpit WX cloud effect. **Bundled static infrastructure:** Datacenters (4,351), Dams (704), and Submarine Cables (712).
+**Also on the globe:** neighborhood overlays · an optional cockpit WX cloud effect. **Bundled static infrastructure:** Datacenters (4,351), Dams (704), Submarine Cables (712), and India Space Assets (20).
 
 ![Diving into the Bahamas and revealing labeled submarine cable routes beneath the globe](docs/media/09-undersea-cables.gif)
 
 **Missing a layer you want?** Open an issue — or add it and send the PR.
+
+### 🇮🇳 India section
+
+One country, both halves of its space programme — the fleet overhead and the
+ground that flies it. Everything here is **🟢 keyless**.
+
+| | What you get |
+|---|---|
+| 🛰️ **ISRO satellite class** | The Indian fleet is pulled out of the catalog as its own green class, with the mission family on the card — `ISRO · NAVIC`, `ISRO · COMMS`, `ISRO · EO`, `ISRO · SCIENCE`. It gets its own row in the live legend with a running count. |
+| ◆ **India Space Assets** | 20 ISRO ground sites — both Sriharikota launch pads, the space centres (VSSC, URSC, SAC, LPSC), and the tracking network (ISTRAC, the Byalalu deep-space antennas, the Hassan and Bhopal master control facilities). Bundled, so it needs no key and no network. |
+| 📍 **City presets** | Delhi, Mumbai and Bengaluru join the location tray, with ISRO Headquarters among the Bengaluru landmarks. |
+
+CelesTrak feeds are organised by orbit, never by operator, so "India" is not
+something the upstream data says — an INSAT arrives tagged `geo`, next to every
+other bird in the belt. The fleet is identified by **mission-series name**
+(`IRNSS-`, `GSAT-`, `CARTOSAT`, …) rather than by a list of catalog numbers,
+which means a satellite launched after this was written classifies correctly
+with no edit, and a mistyped number can never quietly relabel somebody else's
+satellite as Indian. Details in
+[`src/data/indiaSatellites.js`](src/data/indiaSatellites.js).
+
+Try it: turn on **Satellites**, watch the ISRO row appear in the legend, then
+turn on **India Space Assets** and fly down to `13.72N 80.23E` — the pad that
+launched Chandrayaan.
 
 ---
 

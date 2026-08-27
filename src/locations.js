@@ -106,6 +106,46 @@ export const CITY_POIS = {
       { name: 'Museum of the Future', lat: 25.2197, lon: 55.2806, alt: 350, pitch: -20, heading: 30, buildingHeight: 35 },
     ],
   },
+  delhi: {
+    name: 'Delhi',
+    groundElevation: 216,
+    viewBounds: { southwest: { lat: 28.40, lng: 76.84 }, northeast: { lat: 28.88, lng: 77.35 } },
+    pois: [
+      { name: 'India Gate', lat: 28.6129, lon: 77.2295, alt: 600, pitch: -25, heading: 270, buildingHeight: 42 },
+      { name: 'Red Fort', lat: 28.6562, lon: 77.2410, alt: 900, pitch: -30, heading: 90, buildingHeight: 33 },
+      { name: 'Qutub Minar', lat: 28.5245, lon: 77.1855, alt: 450, pitch: -22, heading: 180, buildingHeight: 73 },
+      { name: 'Lotus Temple', lat: 28.5535, lon: 77.2588, alt: 500, pitch: -30, heading: 0, buildingHeight: 34 },
+      { name: 'Rashtrapati Bhavan', lat: 28.6143, lon: 77.1994, alt: 700, pitch: -28, heading: 90, buildingHeight: 55 },
+    ],
+  },
+  mumbai: {
+    name: 'Mumbai',
+    groundElevation: 10,
+    viewBounds: { southwest: { lat: 18.89, lng: 72.77 }, northeast: { lat: 19.28, lng: 72.99 } },
+    pois: [
+      { name: 'Gateway of India', lat: 18.9220, lon: 72.8347, alt: 450, pitch: -25, heading: 90, buildingHeight: 26 },
+      { name: 'Chhatrapati Shivaji Maharaj Terminus', lat: 18.9398, lon: 72.8355, alt: 550, pitch: -25, heading: 180, buildingHeight: 45 },
+      { name: 'Bandra-Worli Sea Link', lat: 19.0330, lon: 72.8180, alt: 1400, pitch: -25, heading: 180, buildingHeight: 126 },
+      { name: 'Marine Drive', lat: 18.9440, lon: 72.8230, alt: 1200, pitch: -22, heading: 350, buildingHeight: 20 },
+      { name: 'Haji Ali Dargah', lat: 18.9827, lon: 72.8089, alt: 500, pitch: -28, heading: 90, buildingHeight: 26 },
+    ],
+  },
+  bengaluru: {
+    name: 'Bengaluru',
+    // The Deccan plateau — the highest ground of any city preset here, and
+    // enough that a sea-level assumption would sink the whole city.
+    groundElevation: 920,
+    viewBounds: { southwest: { lat: 12.83, lng: 77.45 }, northeast: { lat: 13.14, lng: 77.78 } },
+    pois: [
+      { name: 'Vidhana Soudha', lat: 12.9794, lon: 77.5912, alt: 550, pitch: -25, heading: 180, buildingHeight: 46 },
+      // The India section's ground anchor: mission direction for everything the
+      // ISRO satellite class draws overhead.
+      { name: 'ISRO Headquarters', lat: 13.0350, lon: 77.5700, alt: 500, pitch: -25, heading: 180, buildingHeight: 30 },
+      { name: 'Bangalore Palace', lat: 12.9987, lon: 77.5921, alt: 450, pitch: -28, heading: 225, buildingHeight: 25 },
+      { name: 'Lalbagh Glass House', lat: 12.9507, lon: 77.5848, alt: 400, pitch: -30, heading: 0, buildingHeight: 20 },
+      { name: 'UB City', lat: 12.9719, lon: 77.5959, alt: 500, pitch: -22, heading: 45, buildingHeight: 120 },
+    ],
+  },
   dc: {
     name: 'Washington DC',
     groundElevation: 10,

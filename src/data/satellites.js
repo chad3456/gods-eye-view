@@ -32,6 +32,7 @@ import {
 } from './contextStore.js';
 import { holdContinuousRender, releaseContinuousRender } from '../renderGovernor.js';
 import { isExplicitLayerStateOrigin } from './layerState.js';
+import { isIndianSatellite } from './indiaSatellites.js';
 
 /**
  * Satellite Orbits — Real-time positions via CelesTrak TLE + SGP4 propagation.
@@ -78,6 +79,18 @@ const CATALOG_GROUPS = [
   { tag: 'glonass', path: 'glo-ops' },
   { tag: 'galileo', path: 'galileo' },
   { tag: 'geo', path: 'geo' },
+  // Earth-observation birds. Carried for the Indian fleet: the INSAT/GSAT
+  // comsats arrive in `geo`, but Cartosat/Resourcesat/RISAT/Oceansat/EOS fly
+  // in LEO and appear in no other group loaded here — without this the India
+  // class would be geostationary-only, which is the least interesting half of
+  // the fleet. Non-Indian members (Landsat, Sentinel, …) classify through the
+  // normal group path, so the group pays for itself either way.
+  //
+  // OPTIONAL: unlike the five above, this group is not load-bearing. If the
+  // upstream name ever changes, `optional` keeps the failure silent — the
+  // catalog simply loses these satellites instead of the layer chip reporting
+  // a CelesTrak outage that has not happened.
+  { tag: 'resource', path: 'resource', optional: true },
 ];
 
 // Dense-catalog mode (setParams({ catalog: 'dense' })): Starlink shell as
@@ -110,7 +123,7 @@ const TRACK_VIEW_FROM_HIGH_SCALE = 4; // ≈ 2900 km back for MEO/GEO
  * attribute, so classification costs nothing per frame.
  */
 const POINT_OUTLINE = Cesium.Color.WHITE.withAlpha(0.3);
-const _classColor = (group) => Cesium.Color.fromCssColorString(satelliteClassColor(group));
+const _classColor = (group, options) => Cesium.Color.fromCssColorString(satelliteClassColor(group, options));
 
 const POINT_STYLES = {
   // The ISS keeps its own long-standing red hero styling rather than the
@@ -161,6 +174,17 @@ const POINT_STYLES = {
     outlineColor: POINT_OUTLINE,
     outlineWidth: 0,
   },
+  // Indian fleet. Sized with the named constellations rather than the GEO belt
+  // it mostly sits in: this is a class the operator asked to see, so it should
+  // not inherit the 5px the anonymous belt draws at. The color comes from the
+  // same class table as every other style here — `_classColor` needs the name
+  // because ISRO is an operator class that no group tag encodes.
+  isro: {
+    pixelSize: 6,
+    color: _classColor('geo', { name: 'GSAT' }),
+    outlineColor: POINT_OUTLINE,
+    outlineWidth: 0,
+  },
   // Dense-mode extras (Starlink): dim, small, points-only.
   dense: {
     pixelSize: 3,
@@ -172,12 +196,19 @@ const POINT_STYLES = {
 
 /**
  * Resolve the canonical point style for a satellite.
+ *
+ * Precedence mirrors `satelliteClassOf`: the ISS hero style, then operator
+ * identity, then the source group. Keeping the two in the same order is what
+ * stops a satellite's dot and its card from disagreeing about what it is.
  * @param {number} noradId NORAD catalog number.
  * @param {string|undefined} group Catalog group tag (see CATALOG_GROUPS / 'dense').
+ * @param {string|undefined} [name] Catalog name — the only signal that
+ *   identifies the Indian fleet, which no CelesTrak group encodes.
  * @returns {{ pixelSize: number, color: Cesium.Color, outlineColor: Cesium.Color, outlineWidth: number }}
  */
-function _pointStyleFor(noradId, group) {
+function _pointStyleFor(noradId, group, name) {
   if (noradId === ISS_NORAD) return POINT_STYLES.iss;
+  if (isIndianSatellite(name, noradId)) return POINT_STYLES.isro;
   return POINT_STYLES[group] || POINT_STYLES.visual;
 }
 
@@ -273,11 +304,12 @@ function _classTally() {
     return _classTallyCache.counts;
   }
   const entries = [];
-  // Pass the ISS flag, not just the group: during a stations-feed outage the
-  // ISS is ingested as `visual`, and the legend must file it exactly where its
-  // card does (STATION) rather than letting STATION vanish from the legend.
+  // Pass the ISS flag and the identity, not just the group: during a
+  // stations-feed outage the ISS is ingested as `visual`, and the Indian fleet
+  // is spread across whatever groups happened to carry it. The legend must file
+  // both exactly where their cards do rather than letting a class vanish.
   for (const [noradId, sat] of _catalog) {
-    entries.push({ group: sat.group, isIss: noradId === ISS_NORAD });
+    entries.push({ group: sat.group, isIss: noradId === ISS_NORAD, name: sat.name, noradId });
   }
   const counts = tallySatelliteClasses(entries);
   _classTallyCache = { revision: _catalogRevision, counts };
@@ -692,7 +724,7 @@ function _clearTracking(skipViewerUntrack = false, { origin = 'programmatic' } =
   // Re-show the primitive (hidden while the tracked entity rendered the dot)
   // and restore the original group palette from the shared style table (WS-D3)
   if (lastPos) {
-    const style = _pointStyleFor(_trackedNorad, _catalog.get(_trackedNorad)?.group);
+    const style = _pointStyleFor(_trackedNorad, _catalog.get(_trackedNorad)?.group, _catalog.get(_trackedNorad)?.name);
     lastPos.show = true;
     lastPos.pixelSize = style.pixelSize;
     lastPos.color = style.color;
@@ -824,7 +856,7 @@ function _contextSubjectMetadata(noradId, position = null) {
       name,
       operator: '',
       noradId: String(noradId),
-      class: satelliteClassLabel(sat.group, { isIss: noradId === ISS_NORAD }),
+      class: satelliteClassLabel(sat.group, { isIss: noradId === ISS_NORAD, name: sat.name, noradId }),
       altitude: altitudeKm === null ? '' : `${altitudeKm.toLocaleString('en-US')} km`,
     },
   };
@@ -930,7 +962,10 @@ function _updateTrackedSatelliteLabelModel(fallbackAltitudeM = null) {
   // Class leads the detail block: it is what tells the operator WHAT they are
   // looking at, and it stays readable under the IR styles that flatten the
   // dot colors to a single channel (the card is painted above post-FX).
-  const details = [satelliteClassLabel(sat?.group, { isIss: _trackedNorad === ISS_NORAD }), detail];
+  const details = [
+    satelliteClassLabel(sat?.group, { isIss: _trackedNorad === ISS_NORAD, name: sat?.name, noradId: _trackedNorad }),
+    detail,
+  ];
   // Docked companions are consolidated onto the tracked card as SECONDARY info
   // instead of competing with it as separate ambient labels. Identities are
   // preserved: the catalog is untouched and every companion returns to its own
@@ -1457,7 +1492,7 @@ function _updatePointFocus(nowMs) {
       Cesium.SceneTransforms.worldToWindowCoordinates(scene, position, _scratchFocusScreen)
     ),
     cameraDistanceFor: (position) => Cesium.Cartesian3.distance(camera.positionWC, position),
-    baseColorFor: (noradId) => _pointStyleFor(noradId, _catalog.get(noradId)?.group).color,
+    baseColorFor: (noradId) => _pointStyleFor(noradId, _catalog.get(noradId)?.group, _catalog.get(noradId)?.name).color,
   });
   _activeFocusCount = result.activeCount;
 }
@@ -1644,17 +1679,25 @@ const satellitesLayer = {
       }));
       updateSignal.throwIfAborted();
 
-      const failed = results.filter(r => !r.ok).map(r => r.path);
+      const failed = results.filter(r => !r.ok && !r.optional).map(r => r.path);
+      const optionalFailed = results.filter(r => !r.ok && r.optional).map(r => r.path);
       if (failed.length > 0) {
         console.warn(`[Data:Satellites] Groups failed or empty: ${failed.join(', ')}`);
       }
+      if (optionalFailed.length > 0) {
+        // Logged, never surfaced: an optional group is a bonus, and reporting
+        // it at the layer chip would read as a feed outage to the operator.
+        console.info(`[Data:Satellites] Optional groups unavailable: ${optionalFailed.join(', ')}`);
+      }
       console.log(`[Data:Satellites] Loaded ${results.map(r => `${r.tag}:${r.entries.length}`).join(' ')}`);
 
-      // CelesTrak outage guard (H3): if EVERY group failed, bail BEFORE clearing.
+      // CelesTrak outage guard (H3): if every REQUIRED group failed, bail BEFORE
+      // clearing. Optional groups are excluded — a lone optional success is not
+      // a healthy catalog, and a lone optional failure is not an outage.
       // Wiping the collection + catalog here would blank all 838 satellites while
       // the chip still read "just now". Keep the existing (stale) catalog on
       // screen and surface the outage instead — do NOT stamp _lastUpdate.
-      if (results.every(r => !r.ok)) {
+      if (results.filter(r => !r.optional).every(r => !r.ok)) {
         _lastError = 'CelesTrak unreachable';
         console.warn('[Data:Satellites] All CelesTrak groups failed — keeping existing catalog, surfacing outage');
         // Re-apply dense mode is skipped (no fresh core catalog); tracking untouched.
@@ -1719,7 +1762,7 @@ const satellitesLayer = {
         const cartesian = Cesium.Cartesian3.fromDegrees(pos.longitude, pos.latitude, pos.altitude);
 
         // Add point primitive (styling from the shared table, WS-D3)
-        const style = _pointStyleFor(noradId, entry.group);
+        const style = _pointStyleFor(noradId, entry.group, entry.name);
         const point = _pointCollection.add({
           position: cartesian,
           pixelSize: style.pixelSize,
@@ -1865,7 +1908,7 @@ const satellitesLayer = {
           // Human class ("NAV · GPS"), not the raw CelesTrak tag ("GPS-OPS").
           // The detection canvas composites ABOVE the post-FX chain, so this
           // is how class survives NVG/FLIR once the dot colors are collapsed.
-          klass: satelliteClassLabel(cat?.group, { isIss: noradId === ISS_NORAD }),
+          klass: satelliteClassLabel(cat?.group, { isIss: noradId === ISS_NORAD, name: cat?.name, noradId }),
         };
         _detectionObjects.set(noradId, object);
       }

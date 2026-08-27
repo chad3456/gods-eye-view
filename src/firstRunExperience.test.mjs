@@ -646,18 +646,28 @@ test('the DISPLAY rail starts collapsed on a first run, and a stored choice wins
 
 // ── Voice: instruction-only, tool schema byte-unchanged ─────────────────────
 
-test('the voice TOOL SCHEMA is byte-identical to main — the mission mapping is instructions only', () => {
+test('the first-run missions add no tool and no schema edit — the mapping is instructions only', () => {
   const src = fs.readFileSync(new URL('../server/proxies.js', import.meta.url), 'utf8');
   const start = src.indexOf('const GEV_REALTIME_TOOLS = [');
   assert.ok(start > 0, 'GEV_REALTIME_TOOLS must still be a single literal array');
   const end = src.indexOf('\n];\n', start);
   const block = src.slice(start, end + 4);
 
-  assert.equal(block.length, 31104, 'tool schema byte length drifted from the frozen baseline');
+  // A pinned baseline, not a claim that the schema never moves. Its job is to
+  // make ANY schema edit land in review, because the model's session cache
+  // busts on one. Rebase it only alongside the change that moved it, and name
+  // that change here.
+  //
+  // Baseline history:
+  //   31104 / 3ace1997… — first-run missions shipped (no schema edit of their own)
+  //   31268 / a2c6b7ae… — India section added `india-space-assets` to the
+  //                       three layer-id enums (set_layer_visibility,
+  //                       show_data_layers_menu, get_entity_context)
+  assert.equal(block.length, 31268, 'tool schema byte length drifted from the frozen baseline');
   assert.equal(
     crypto.createHash('sha256').update(block).digest('hex'),
-    '3ace199727934e851902e4899c423d549d34d3f53469dcb56f07fc070d3f9d66',
-    'the first-run missions must ride EXISTING tools: no schema edit, no cache bust',
+    'a2c6b7ae4ec66a3336aee5962868a8d2620868a284d80ea187f1819ec95e3f86',
+    'a schema edit must be deliberate and reviewed: re-derive this only with the change that caused it',
   );
 
   // ...and the mapping that makes them reachable by voice is one instruction

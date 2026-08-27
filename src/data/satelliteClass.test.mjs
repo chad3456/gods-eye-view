@@ -465,3 +465,53 @@ test('a dependency owner hiding the points surrenders the whole row', async () =
     _clearDenseCatalogStateForTest();
   }
 });
+
+test('operator identity beats the source group for the Indian fleet', () => {
+  // An INSAT arrives from CelesTrak tagged `geo`, indistinguishable from any
+  // other bird in the belt. Without the identity override it would read GEO,
+  // and the India section would have nothing to show.
+  assert.equal(satelliteClassOf('geo', { name: 'INSAT-3DR' }).klass, 'isro');
+  assert.equal(satelliteClassLabel('geo', { name: 'INSAT-3DR' }), 'ISRO · COMMS');
+  assert.equal(satelliteClassLabel('gps-ops', { name: 'IRNSS-1C' }), 'ISRO · NAVIC');
+  assert.equal(satelliteClassLabel('resource', { name: 'CARTOSAT-2F' }), 'ISRO · EO');
+
+  // ...and a non-Indian satellite in the same group is untouched.
+  assert.equal(satelliteClassOf('geo', { name: 'INTELSAT 901' }).klass, 'geo');
+  assert.equal(satelliteClassLabel('geo', { name: 'INTELSAT 901' }), 'GEO');
+});
+
+test('the ISS outranks operator identity, so the station rule cannot be shadowed', () => {
+  assert.equal(satelliteClassOf('visual', { isIss: true, name: 'ISS (ZARYA)' }).klass, 'station');
+  assert.equal(satelliteClassLabel('geo', { isIss: true, name: 'GSAT-30' }), 'STATION · ISS');
+});
+
+test('the ISRO class is a real class with a color no other class uses', () => {
+  assert.ok(SATELLITE_CLASS_ORDER.includes('isro'));
+  const spec = SATELLITE_CLASSES.isro;
+  assert.equal(spec.label, 'ISRO');
+  assert.match(spec.color, /^#[0-9a-f]{6}$/i);
+  // Amber is the app's reserved known-military convention (flights.js
+  // MIL_TINT #FFB800); a satellite operator class must not borrow it.
+  assert.notEqual(spec.color.toLowerCase(), '#ffb800');
+  const colors = Object.values(SATELLITE_CLASSES).map((entry) => entry.color.toLowerCase());
+  assert.equal(new Set(colors).size, colors.length, 'every class color must be distinct');
+});
+
+test('the legend tallies the Indian fleet as its own class', () => {
+  const counts = tallySatelliteClasses([
+    { group: 'geo', name: 'INSAT-3DR' },
+    { group: 'geo', name: 'GSAT-30' },
+    { group: 'geo', name: 'INTELSAT 901' },
+    { group: 'stations', isIss: true, name: 'ISS (ZARYA)' },
+  ]);
+  assert.equal(counts.isro, 2);
+  assert.equal(counts.geo, 1);
+  assert.equal(counts.station, 1);
+
+  const legend = satelliteClassLegend(counts);
+  const isro = legend.find((entry) => entry.klass === 'isro');
+  assert.ok(isro, 'ISRO must appear in the legend when the fleet is on screen');
+  assert.equal(isro.count, 2);
+  // A class with no members must not advertise itself.
+  assert.equal(satelliteClassLegend({ geo: 1 }).some((entry) => entry.klass === 'isro'), false);
+});
