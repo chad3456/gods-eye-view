@@ -3,7 +3,9 @@
 // `MapStackController.getStacks()`. The four accepted sources below are
 // the whole shipped set; keeping the allowlist explicit means a stack added to
 // `MAP_STACKS` for internal use cannot reach the tray until someone names it
-// here.
+// here. `esri-aerial` sits between the ion stacks and OSM because it is the
+// keyless imagery source: it is what a deployment without a Google Maps key
+// (and without an ion token) actually boots into.
 //
 // The chips are a control SURFACE only: selecting one calls back into the same
 // `_setMapStack()` path the dropdown's `change` handler used, and the active
@@ -15,6 +17,7 @@ export const PRESENTED_MAP_STACK_IDS = Object.freeze([
   'photoreal',
   'bing-aerial',
   'bing-labels',
+  'esri-aerial',
   'osm',
 ]);
 

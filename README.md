@@ -61,7 +61,8 @@ The live layers are grounded in public feeds: the airliner crossing your screen 
 
 Requires Node.js 24.14.x or 26.x (enforced by `package.json`).
 
-1. Copy `.env.example` → `.env` and set `GOOGLE_MAPS_API_KEY`.
+1. Copy `.env.example` → `.env`. Set `GOOGLE_MAPS_API_KEY` for the photorealistic
+   planet — or set nothing and run [keyless](#-no-google-maps-key-run-keyless).
 2. Install and run:
 
 ```bash
@@ -71,11 +72,41 @@ npm run dev -- --host localhost --port 4173
 
 3. Open **`http://localhost:4173`**. Cold start settles in under two seconds on a recent laptop (median 1.86 s in a point-in-time M5/Chrome capture — [docs/PERFORMANCE.md](docs/PERFORMANCE.md); a comparison baseline, not a hardware requirement). A first-run card offers to stage a mission for you — **Live Contacts**, **Space Missions**, **Environmental** — or leaves you to explore manually.
 
-**That one key is the whole entry fee.** Everything in this README is color-coded — 🟢 needs nothing · 🟡 free key · 🔴 metered — and Google Maps is the only 🔴 you need: it buys the photorealistic planet, and most of the globe lights up 🟢 from there. Full map in [Keys & Costs](#-api-keys).
+**That one key is the whole entry fee — and even it is optional.** Everything in this README is color-coded — 🟢 needs nothing · 🟡 free key · 🔴 metered — and Google Maps is the only 🔴 that changes the basemap: it buys the photorealistic planet, and most of the globe lights up 🟢 from there. Without it the app boots on keyless aerial imagery with OSM-backed search — see [No Google Maps key](#-no-google-maps-key-run-keyless). Full map in [Keys & Costs](#-api-keys).
 
 The dev server binds to **localhost** — your keys stay on your machine. Sharing on a LAN and the cost rails live in [Keys & Costs](#-api-keys) and [SECURITY.md](SECURITY.md).
 
 **macOS shortcut:** `./scripts/dev-fresh.sh` clears the Vite cache and pulls your keys straight from the Keychain.
+
+### 🗺️ No Google Maps key? Run keyless
+
+`GOOGLE_MAPS_API_KEY` is optional. Without it the app skips the photoreal
+tileset and boots on **Esri World Imagery** (keyless global aerial) draped on
+keyless Re:Earth terrain, while place search, voice place resolution and
+annotation anchoring fall back to **OSM Nominatim** through the same-origin
+`/api/geocode` proxy.
+
+What you give up is the photogrammetric 3D mesh and Google-grade geocoding.
+Every data layer — flights, ships, satellites, earthquakes, CCTV, radio,
+traffic, fires, cables, installations — is untouched; they were already keyless
+or server-brokered. Add the key later and photoreal tiles plus Google geocoding
+switch back on with no code change.
+
+### ☁️ Deploy it
+
+The `/api/*` proxies that back every live layer are dev-server middlewares, so
+a plain static build of `dist/` would 404 on all of them. `api/[...path].js`
+mounts the same middlewares (from `server/proxies.js`) as one catch-all
+serverless function, which makes the app deployable as-is:
+
+```bash
+npm i -g vercel && vercel        # or import the repo at vercel.com/new
+```
+
+Zero environment variables required — it deploys keyless and you add keys after.
+Full walkthrough, environment-variable table, and the serverless caveats (live
+AIS ships need a long-lived process) are in
+**[docs/DEPLOY-VERCEL.md](docs/DEPLOY-VERCEL.md)**.
 
 ---
 
@@ -269,11 +300,11 @@ Most of the globe is 🟢: flights (anonymous), military traffic, satellites, ea
 
 ### What you need for the good experience
 
-Five keys cover the fully keyed experience. Three currently offer no-cost developer access; Google Maps and OpenAI are usage-metered. Provider prices and allowances change, so use the linked pricing pages before relying on a budget estimate:
+Five keys cover the fully keyed experience. Three currently offer no-cost developer access; Google Maps and OpenAI are usage-metered. **None are required to start** — the app runs keyless (see [No Google Maps key](#-no-google-maps-key-run-keyless)). Provider prices and allowances change, so use the linked pricing pages before relying on a budget estimate:
 
 | | Key | Why | Get it |
 |---|-----|-----|--------|
-| 🔴 | **Google Maps** *(required)* | The photorealistic 3D planet ([Map Tiles API](https://developers.google.com/maps/documentation/tile)) | [Google Cloud Console](https://console.cloud.google.com/) — metered; [check current pricing](https://developers.google.com/maps/billing-and-pricing/pricing) and URL-restrict it |
+| 🔴 | **Google Maps** *(optional — [keyless mode](#-no-google-maps-key-run-keyless) covers the basemap)* | The photorealistic 3D planet ([Map Tiles API](https://developers.google.com/maps/documentation/tile)) | [Google Cloud Console](https://console.cloud.google.com/) — metered; [check current pricing](https://developers.google.com/maps/billing-and-pricing/pricing) and URL-restrict it |
 | 🔴 | **OpenAI** | 🎙️ The voice experience + AI HUD summary. Want another provider behind the mic? PRs welcome | [platform.openai.com](https://platform.openai.com) — metered; [check current API pricing](https://openai.com/api/pricing/) |
 | 🟡 | **AISStream** | 🚢 Live global ships | [aisstream.io](https://aisstream.io) — free, seriously, it's a two-minute signup |
 | 🟡 | **NASA FIRMS** | 🔥 Live active fires | [firms.modaps.eosdis.nasa.gov](https://firms.modaps.eosdis.nasa.gov/api/map_key/) — free |

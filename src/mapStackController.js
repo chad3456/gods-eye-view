@@ -26,6 +26,13 @@ export const MAP_STACKS = [
     requiresIon: true,
   },
   {
+    id: 'esri-aerial',
+    label: 'Esri Aerial',
+    shortLabel: 'Esri',
+    kind: 'esri',
+    requiresIon: false,
+  },
+  {
     id: 'osm',
     label: 'OSM',
     shortLabel: 'OSM',
@@ -35,6 +42,28 @@ export const MAP_STACKS = [
 ];
 
 const DEFAULT_OSM_CREDIT = '© OpenStreetMap contributors';
+
+// Keyless global aerial imagery (Esri World Imagery, served from the public
+// ArcGIS Online REST cache). This is the no-key stand-in for Google
+// Photorealistic 3D Tiles: it is 2D imagery draped on keyless terrain rather
+// than a photogrammetric mesh, but it keeps a deployment without a
+// GOOGLE_MAPS_API_KEY looking like an imagery console instead of a road map.
+// Attribution is mandatory under Esri's terms of use, so the credit rides on
+// the provider and is shown in the on-globe credit line.
+const ESRI_WORLD_IMAGERY_URL = 'https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
+const ESRI_WORLD_IMAGERY_CREDIT = 'Imagery © Esri, Maxar, Earthstar Geographics, and the GIS User Community';
+// The public World_Imagery cache is published to level 19 worldwide (a few
+// metros go deeper). Requesting past the published maximum returns 4xx tiles,
+// which Cesium renders as holes, so the provider is capped here and the globe
+// simply upsamples the last real level when the camera pushes closer.
+const ESRI_WORLD_IMAGERY_MAX_LEVEL = 19;
+
+// Stack the controller falls back to when the photoreal tileset is absent —
+// either because no GOOGLE_MAPS_API_KEY was configured or because the tileset
+// failed to load. Keyless aerial imagery beats the OSM road raster as a
+// default here: the app's styles, HUD and overlays are all designed to read
+// over imagery.
+export const KEYLESS_DEFAULT_STACK_ID = 'esri-aerial';
 
 // Keyless global ellipsoidal terrain (Re:Earth Terrain / Mapterhorn, CC BY 4.0,
 // EGM2008 geoid via NGA) — quantized-mesh 1.0, `ellipsoid` data-type. Fixes
@@ -62,7 +91,7 @@ export class MapStackController {
     this.cesiumToken = String(cesiumToken || '').trim();
     this._onChange = onChange;
     this._onError = onError;
-    this._activeId = googleTileset ? initialStack : 'osm';
+    this._activeId = initialStack;
     this._imageryLayer = null;
     this._imageryProviders = new Map();
     this._isSwitching = false;
@@ -89,7 +118,7 @@ export class MapStackController {
     this._switchGen = 0;
 
     if (!this.getStack(this._activeId) || !this.isStackAvailable(this._activeId)) {
-      this._activeId = googleTileset ? 'photoreal' : 'osm';
+      this._activeId = googleTileset ? 'photoreal' : KEYLESS_DEFAULT_STACK_ID;
     }
   }
 
@@ -155,8 +184,18 @@ export class MapStackController {
   }
 
   async setStack(id, { silent = false } = {}) {
-    const stack = this.getStack(id) || this.getStack('photoreal');
+    let stack = this.getStack(id) || this.getStack('photoreal');
     if (!stack) return null;
+
+    // A deployment without a Google Maps key has no photoreal tileset, but
+    // 'photoreal' is still the id every share link and unknown-id fallback
+    // resolves to. Substituting the keyless default here (instead of erroring)
+    // keeps those links restorable — the operator gets the shared camera over
+    // keyless imagery rather than a "stack unavailable" toast and no map.
+    if (stack.kind === 'photoreal' && !this.isStackAvailable(stack.id)) {
+      const keyless = this.getStack(KEYLESS_DEFAULT_STACK_ID);
+      if (keyless && this.isStackAvailable(keyless.id)) stack = keyless;
+    }
 
     if (!this.isStackAvailable(stack.id)) {
       const message = this._unavailableReason(stack);
@@ -256,6 +295,12 @@ export class MapStackController {
     let provider;
     if (stack.kind === 'ion') {
       provider = await Cesium.createWorldImageryAsync({ style: stack.style });
+    } else if (stack.kind === 'esri') {
+      provider = new Cesium.UrlTemplateImageryProvider({
+        url: ESRI_WORLD_IMAGERY_URL,
+        maximumLevel: ESRI_WORLD_IMAGERY_MAX_LEVEL,
+        credit: ESRI_WORLD_IMAGERY_CREDIT,
+      });
     } else if (stack.kind === 'osm') {
       provider = new Cesium.OpenStreetMapImageryProvider({
         url: 'https://tile.openstreetmap.org/',

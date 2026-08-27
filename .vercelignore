@@ -1,0 +1,17 @@
+# Build/runtime junk that must never be uploaded.
+dist
+node_modules
+.gev-cache
+.gev-logs
+.gstack
+screenshots
+qa-shots
+output
+3d-models
+*.log
+
+# Unit tests, QA harnesses, and offline tooling are not part of the deployed
+# app. The serverless function imports server/proxies.js and src/data/*, which
+# are kept.
+**/*.test.mjs
+tools
