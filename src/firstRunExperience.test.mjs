@@ -434,16 +434,16 @@ test('the tile is the FULLY CONFIGURED experience: quakes and fires together', (
   const environmental = FIRST_RUN_MISSIONS.environmental;
   assert.deepEqual(environmental.layerIds, ['earthquakes', 'local-firms']);
 
-  // Keyless, the honest surface is the LAYER ROW ("KEY REQUIRED"), which the
-  // FIRMS layer already reports. The misleading part is the GLOBAL chip folding
-  // that row into LOAD FAILED — a defect in the shared state machine, ledgered
-  // post-launch, and the note must stay where the next editor will read it
+  // Both halves now deliver keyless: the FIRMS proxy falls back to NASA's
+  // public active-fire archive, so the tile no longer has a degraded variant.
+  // The shared-state-machine defect the note described is latent rather than
+  // fixed, and the pointer to it must stay where the next editor will read it
   // rather than being re-discovered as a launcher bug.
   const module = fs.readFileSync(new URL('./firstRunExperience.js', import.meta.url), 'utf8');
   const table = module.slice(module.indexOf('  environmental: Object.freeze({'), module.indexOf('  explore:'));
-  assert.match(table, /KEY REQUIRED/);
+  assert.match(table, /RESOLVED at the root/);
   assert.match(table, /src\/loadingFeedback\.js/);
-  assert.match(table, /LEDGERED post-launch/);
+  assert.match(table, /latent/);
 });
 
 test('every visitor gets the same tile — there is no degraded keyless variant', async () => {

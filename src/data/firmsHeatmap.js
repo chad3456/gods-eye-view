@@ -139,8 +139,6 @@ export function createFirmsHeatmapLayer({
   let _enabled = false;
   let _destroyed = false;
   let _loading = false;
-  /** True when the proxy answered 503 {error:'no_key'} — FIRMS_MAP_KEY unset. */
-  let _keyRequired = false;
   /** True when the proxy served a cached payload past TTL (upstream failing). */
   let _stale = false;
   /** Surfaced error string when the live fetch failed outright. */
@@ -275,7 +273,6 @@ export function createFirmsHeatmapLayer({
       _count = 0;
       _cellCount = 0;
       _lastUpdate = null;
-      _keyRequired = false;
       _stale = false;
       _error = null;
       _currentLodId = null;
@@ -297,7 +294,12 @@ export function createFirmsHeatmapLayer({
      * `error` (established qa-failstate pattern: a dead feed must never look
      * like a healthy empty layer) with a matching human `loadingLabel`:
      * 'LIVE · updated Xm ago' fresh, 'STALE · cached Xh' when the proxy
-     * served past-TTL cache, 'KEY REQUIRED' keyless.
+     * served past-TTL cache.
+     *
+     * There is no key-required state any more: without FIRMS_MAP_KEY the proxy
+     * serves the same VIIRS detections from FIRMS's public archive, so keyless
+     * fires are live fires. A configured key buys a faster refresh and a quota
+     * readout, not the data.
      */
     getStats() {
       const now = Date.now();
@@ -305,8 +307,6 @@ export function createFirmsHeatmapLayer({
       let loadingLabel = '';
       if (_loading) {
         loadingLabel = _fires.length ? 'refreshing...' : 'loading...';
-      } else if (_keyRequired) {
-        loadingLabel = 'KEY REQUIRED';
       } else if (_stale) {
         loadingLabel = staleText;
       } else if (_error) {
@@ -320,8 +320,10 @@ export function createFirmsHeatmapLayer({
         lastUpdate: _lastUpdate,
         loading: _loading,
         stale: _stale,
-        keyRequired: _keyRequired,
-        error: _keyRequired ? 'KEY REQUIRED' : (_stale ? staleText : _error),
+        // Retained (always false) because loadingFeedback.js's shared state
+        // machine reads it for every layer; FIRMS simply can no longer enter it.
+        keyRequired: false,
+        error: _stale ? staleText : _error,
         loadingLabel,
       };
     },
@@ -410,12 +412,13 @@ export function createFirmsHeatmapLayer({
 
   /**
    * Fetch live fires from the /api/firms proxy and swap them in. Handles the
-   * three degraded states distinctly: keyless (503 {error:'no_key'} → KEY
-   * REQUIRED, no retry storm — the 10 min poll re-checks cheaply without
-   * touching upstream), stale (proxy served past-TTL cache → surfaced via
-   * getStats), and outright failure (existing fires are KEPT — old data
-   * beats a wiped map). A click-selected fire survives the swap when the
+   * two degraded states distinctly: stale (proxy served past-TTL cache →
+   * surfaced via getStats) and outright failure (existing fires are KEPT — old
+   * data beats a wiped map). A click-selected fire survives the swap when the
    * same detection (lat/lon/acqMs) is still present.
+   *
+   * The former keyless state is gone: the proxy falls back to FIRMS's public
+   * archive, so a missing MAP_KEY is no longer a reason to have no fires.
    */
   async function loadHeatmap() {
     if (!_dataSource) return;
@@ -428,17 +431,10 @@ export function createFirmsHeatmapLayer({
         try {
           payload = await response.json();
         } catch { /* non-JSON error body — fall through to the generic error */ }
-        if (response.status === 503 && payload?.error === 'no_key') {
-          _keyRequired = true;
-          _error = null;
-          _stale = false;
-          return;
-        }
-        throw new Error(`FIRMS HTTP ${response.status}`);
+        throw new Error(payload?.error ? `FIRMS: ${payload.error}` : `FIRMS HTTP ${response.status}`);
       }
 
       const payload = await response.json();
-      _keyRequired = false;
       _error = null;
       _stale = Boolean(payload?.stale);
       const previousSelection = _selectedFire;

@@ -1987,6 +1987,27 @@ function firmsProxy() {
   const TTL_MS = 30 * 60_000;
   const STATUS_TTL_MS = 5 * 60_000;
   const SOURCES = ['VIIRS_NOAA20_NRT', 'VIIRS_NOAA21_NRT', 'VIIRS_SNPP_NRT'];
+  /**
+   * Keyless fallback sources: FIRMS's public "Active Fire Data" archive, the
+   * same VIIRS detections the keyed API serves, published as open CSV with no
+   * MAP_KEY.
+   *
+   * This matters because it is the SAME DATA IN THE SAME FORMAT — parsed by the
+   * same `parseFirmsCsv`, producing the same records with a real `frp` on each.
+   * A different fire source (EONET's event feed, say) would have meant either
+   * dropping FRP — which drives sprite size, color and the "FRP nn MW" label —
+   * or inventing a number to put behind a label that reads as a measurement.
+   * Neither is acceptable, so the fallback trades a key for nothing at all
+   * except a coarser refresh cadence.
+   *
+   * `label` is what /status reports; `path` is the archive file.
+   */
+  const KEYLESS_SOURCES = [
+    { label: 'VIIRS_NOAA20_ARCHIVE', path: 'noaa-20-viirs-c2/csv/J1_VIIRS_C2_Global_24h.csv' },
+    { label: 'VIIRS_NOAA21_ARCHIVE', path: 'noaa-21-viirs-c2/csv/J2_VIIRS_C2_Global_24h.csv' },
+    { label: 'VIIRS_SNPP_ARCHIVE', path: 'suomi-npp-viirs-c2/csv/SUOMI_VIIRS_C2_Global_24h.csv' },
+  ];
+  const KEYLESS_BASE = 'https://firms.modaps.eosdis.nasa.gov/data/active_fire/';
   const CACHE_DIR = path.join(process.cwd(), '.gev-cache');
   const CACHE_PATH = path.join(CACHE_DIR, 'firms.json');
 
@@ -2037,27 +2058,47 @@ function firmsProxy() {
   }
 
   /**
+   * Fetch + parse one keyless archive file. Same contract as `fetchSource`:
+   * throws on HTTP error or a non-CSV body.
+   */
+  async function fetchKeylessSource(source) {
+    const res = await fetch(`${KEYLESS_BASE}${source.path}`, { signal: AbortSignal.timeout(60_000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const records = parseFirmsCsv(await res.text());
+    if (records === null) throw new Error('non-CSV upstream response');
+    return records;
+  }
+
+  /**
    * Refresh all sources sequentially (quota courtesy — never in parallel).
    * Partial success (≥1 source ok) still produces a cacheable entry with the
    * failed sources marked ok:false; total failure throws so the caller can
    * serve stale.
+   *
+   * With no MAP_KEY the keyless archive files stand in, source-for-source.
+   * The record shape is identical either way, so nothing downstream — the
+   * 24 h filter, the heatmap, the FRP label — can tell which one it got.
+   * @param {string} key MAP_KEY, or '' to use the keyless archive.
    */
   async function refreshUpstream(key) {
     const now = Date.now();
     const sources = [];
     const fires = [];
-    for (const source of SOURCES) {
+    const plan = key
+      ? SOURCES.map((source) => ({ label: source, fetch: () => fetchSource(key, source) }))
+      : KEYLESS_SOURCES.map((source) => ({ label: source.label, fetch: () => fetchKeylessSource(source) }));
+    for (const { label, fetch: fetchOne } of plan) {
       try {
-        const records = filterTrailing24h(await fetchSource(key, source), now);
-        sources.push({ source, count: records.length, ok: true });
+        const records = filterTrailing24h(await fetchOne(), now);
+        sources.push({ source: label, count: records.length, ok: true });
         fires.push(...records);
       } catch (err) {
-        console.warn(`[firms-proxy] ${source} fetch failed:`, err?.message || err);
-        sources.push({ source, count: 0, ok: false });
+        console.warn(`[firms-proxy] ${label} fetch failed:`, err?.message || err);
+        sources.push({ source: label, count: 0, ok: false });
       }
     }
     if (!sources.some((s) => s.ok)) throw new Error('all FIRMS sources failed');
-    return { at: now, sources, fires };
+    return { at: now, sources, fires, keyless: !key };
   }
 
   /**
@@ -2121,24 +2162,19 @@ function firmsProxy() {
           await readDiskOnce();
 
           if (subPath === '/status') {
-            if (!key) {
-              sendJson(200, { hasKey: false, lastFetch: null, count: null, stale: false, ttlMs: TTL_MS, transactions: null });
-              return;
-            }
-            const transactions = await getTransactions(key);
+            // `hasKey` still means exactly what it meant — a MAP_KEY is
+            // configured — because the quota readout below depends on one.
+            // `keyless` is the new signal: fires are live either way.
+            const transactions = key ? await getTransactions(key) : null;
             sendJson(200, {
-              hasKey: true,
+              hasKey: Boolean(key),
+              keyless: !key,
               lastFetch: mem ? mem.at : null,
               count: mem ? mem.fires.length : null,
               stale: mem ? Date.now() - mem.at >= TTL_MS : false,
               ttlMs: TTL_MS,
               transactions,
             });
-            return;
-          }
-
-          if (!key) {
-            sendJson(503, { error: 'no_key' });
             return;
           }
 
@@ -2170,7 +2206,11 @@ function firmsProxy() {
           } else if (entry) {
             sendJson(200, buildPayload(entry, true)); // upstream down — stale beats empty
           } else {
-            sendJson(502, { error: 'firms fetch failed and no cache available' });
+            sendJson(502, {
+              error: key
+                ? 'firms fetch failed and no cache available'
+                : 'keyless FIRMS archive unavailable and no cache available',
+            });
           }
         } catch (err) {
           console.warn('[firms-proxy] error:', err?.message || err);

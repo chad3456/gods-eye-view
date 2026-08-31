@@ -103,15 +103,16 @@ export const FIRST_RUN_MISSIONS = Object.freeze({
     // for the FULLY CONFIGURED experience (product decision, 2026-08-23): the tile
     // promises both, so it turns on both, and the subcopy in index.html says so.
     //
-    // Keyless, FIRMS is honest where it counts — its own layer row reads
-    // "UNAVAILABLE · NASA FIRMS · LIVE · KEY REQUIRED", and the quakes half of
-    // the tile still delivers in full. What is NOT honest is the GLOBAL status
-    // chip, which has no key-required terminal state and folds that row into
-    // "LOAD FAILED". That aggregation is the defect, not this preset: fixing it
-    // means a KEY REQUIRED terminal state in src/loadingFeedback.js, a state
-    // machine shared by every layer and not a thing to refactor the night
-    // before a launch. LEDGERED post-launch. Until it lands, keyless visitors
-    // are judged on the layer row, which tells them the truth.
+    // The keyless caveat that used to live here is RESOLVED at the root: the
+    // FIRMS proxy now falls back to NASA's public active-fire archive, the same
+    // VIIRS detections served without a MAP_KEY, so a keyless visitor gets real
+    // fires and the layer has no key-required state left to report.
+    //
+    // The defect it described — the GLOBAL status chip having no key-required
+    // terminal state and folding such a row into "LOAD FAILED" — is untouched
+    // and still ledgered against src/loadingFeedback.js. No shipped layer can
+    // reach it today, so it is latent rather than visible; the next layer that
+    // needs a key-required row will surface it again.
     layerIds: Object.freeze(['earthquakes', 'local-firms']),
     busyText: 'Scanning active events…',
   }),
