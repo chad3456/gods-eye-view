@@ -5322,6 +5322,118 @@ function readRequestBody(req, maxBytes = 1024 * 1024) {
  * Cesium feature metadata. Nearby Search supplies the names around the actual
  * screen-space target without exposing the Google API key in the request.
  */
+/**
+ * A required finite query coordinate, or NaN when the parameter is absent.
+ *
+ * `Number(null)` is 0, so reading a missing `lat` straight through
+ * `Number(searchParams.get(...))` yields a perfectly finite zero — and a
+ * request that forgot its coordinates silently becomes a lookup in the Gulf of
+ * Guinea instead of a 400.
+ * @param {URLSearchParams} params
+ * @param {string} name
+ * @returns {number}
+ */
+function requiredCoordinate(params, name) {
+  const raw = params.get(name);
+  if (raw === null || String(raw).trim() === '') return Number.NaN;
+  return Number(raw);
+}
+
+/** Radius (m) → Overpass query timeout, kept small: this is an interactive path. */
+const OVERPASS_PLACES_TIMEOUT_S = 12;
+const OVERPASS_PLACES_MAX_BYTES = 2 * 1024 * 1024;
+const OVERPASS_PLACES_ENDPOINT = 'https://overpass-api.de/api/interpreter';
+
+/**
+ * Named POIs within a radius, via Overpass — the keyless stand-in for Places
+ * Nearby Search.
+ *
+ * Only NAMED features are asked for (`["name"]`), because an unnamed node is
+ * noise to every caller: the voice assistant reads these out loud and the
+ * context panel lists them. `out center` makes ways and relations report a
+ * single point, so a building footprint answers the same shape a node does.
+ * @returns {Promise<Array<object>>} places, nearest first
+ */
+async function nearbyPlacesViaOverpass(latitude, longitude, radiusM) {
+  const radius = Math.round(radiusM);
+  const around = `${radius},${latitude.toFixed(6)},${longitude.toFixed(6)}`;
+  const selectors = ['historic', 'tourism', 'amenity', 'leisure', 'aeroway', 'man_made', 'building']
+    .map((key) => `nwr["name"]["${key}"](around:${around});`)
+    .join('');
+  const query = `[out:json][timeout:${OVERPASS_PLACES_TIMEOUT_S}];(${selectors});out center ${OVERPASS_PLACES_MAX_RESULTS};`;
+
+  const response = await fetch(OVERPASS_PLACES_ENDPOINT, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'User-Agent': NOMINATIM_USER_AGENT,
+    },
+    body: `data=${encodeURIComponent(query)}`,
+    signal: AbortSignal.timeout((OVERPASS_PLACES_TIMEOUT_S + 5) * 1000),
+  });
+  if (!response.ok) throw new Error(`overpass ${response.status}`);
+  const body = await readResponseJsonCapped(response, OVERPASS_PLACES_MAX_BYTES);
+
+  const seen = new Set();
+  return (Array.isArray(body?.elements) ? body.elements : [])
+    .map((element) => overpassElementToPlace(element, latitude, longitude))
+    .filter((place) => {
+      if (!place) return false;
+      // Overpass returns the same feature once per matching tag, and a
+      // building often carries several. De-dupe on name+position.
+      const key = `${place.name.toLowerCase()}|${place.latitude.toFixed(5)}|${place.longitude.toFixed(5)}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    // Nearest first, matching what Places Nearby returns.
+    .sort((a, b) => a.distanceM - b.distanceM)
+    .slice(0, OVERPASS_PLACES_MAX_RESULTS);
+}
+
+/** Cap on rows asked of Overpass and returned to the caller. */
+const OVERPASS_PLACES_MAX_RESULTS = 20;
+
+/**
+ * A named place near a point, via Nominatim — the keyless stand-in for Places
+ * Text Search.
+ *
+ * The radius becomes a viewbox rather than a hard bound: the caller is
+ * recovering a name the geocoder already failed on, so a nearby match must be
+ * PREFERRED without excluding the only match when it sits just outside.
+ * @returns {Promise<Array<object>>} places, nearest first
+ */
+async function textSearchViaNominatim(textQuery, latitude, longitude, radiusM) {
+  // Degrees of latitude per metre; longitude is scaled by the parallel so the
+  // box stays roughly square on the ground at high latitudes.
+  const dLat = radiusM / 111_320;
+  const dLon = dLat / Math.max(0.2, Math.cos(latitude * Math.PI / 180));
+  const query = new URLSearchParams({
+    q: textQuery,
+    format: 'jsonv2',
+    addressdetails: '1',
+    namedetails: '1',
+    limit: '5',
+    viewbox: [
+      (longitude - dLon).toFixed(6),
+      (latitude + dLat).toFixed(6),
+      (longitude + dLon).toFixed(6),
+      (latitude - dLat).toFixed(6),
+    ].join(','),
+    bounded: '0',
+  });
+
+  const body = await throughNominatimGate(() => fetchJsonCapped(
+    `https://nominatim.openstreetmap.org/search?${query}`,
+    nominatimHeaders(),
+  ));
+
+  return (Array.isArray(body) ? body : [])
+    .map((hit) => nominatimHitToPlace(hit, latitude, longitude))
+    .filter(Boolean)
+    .sort((a, b) => a.distanceM - b.distanceM);
+}
+
 function googlePlacesContextProxy() {
   function install(middlewares) {
     middlewares.use('/api/google/nearby-places', async (req, res) => {
@@ -5345,21 +5457,30 @@ function googlePlacesContextProxy() {
       }
 
       const apiKey = process.env.GOOGLE_MAPS_API_KEY;
-      if (!apiKey) {
-        res.statusCode = 503;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ error: 'GOOGLE_MAPS_API_KEY is not set', places: [] }));
-        return;
-      }
 
       const requestUrl = new URL(req.url || '', 'http://localhost');
-      const latitude = Number(requestUrl.searchParams.get('lat'));
-      const longitude = Number(requestUrl.searchParams.get('lon'));
+      const latitude = requiredCoordinate(requestUrl.searchParams, 'lat');
+      const longitude = requiredCoordinate(requestUrl.searchParams, 'lon');
       const radiusM = Math.max(25, Math.min(5000, Number(requestUrl.searchParams.get('radiusM')) || 250));
       if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
         res.statusCode = 400;
         res.setHeader('Content-Type', 'application/json');
         res.end(JSON.stringify({ error: 'Valid lat and lon are required', places: [] }));
+        return;
+      }
+
+      if (!apiKey) {
+        try {
+          const places = await nearbyPlacesViaOverpass(latitude, longitude, radiusM);
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Cache-Control', 'private, max-age=300');
+          res.end(JSON.stringify({ places, error: null, source: 'overpass' }));
+        } catch (error) {
+          res.statusCode = 502;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.end(JSON.stringify({ error: error?.message || 'keyless nearby places failed', places: [] }));
+        }
         return;
       }
 
@@ -5459,22 +5580,31 @@ function googlePlacesContextProxy() {
       }
 
       const apiKey = process.env.GOOGLE_MAPS_API_KEY;
-      if (!apiKey) {
-        res.statusCode = 503;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ error: 'GOOGLE_MAPS_API_KEY is not set', places: [] }));
-        return;
-      }
 
       const requestUrl = new URL(req.url || '', 'http://localhost');
       const textQuery = String(requestUrl.searchParams.get('q') || '').trim();
-      const latitude = Number(requestUrl.searchParams.get('lat'));
-      const longitude = Number(requestUrl.searchParams.get('lon'));
+      const latitude = requiredCoordinate(requestUrl.searchParams, 'lat');
+      const longitude = requiredCoordinate(requestUrl.searchParams, 'lon');
       const radiusM = Math.max(50, Math.min(50000, Number(requestUrl.searchParams.get('radiusM')) || 4000));
       if (!textQuery || !Number.isFinite(latitude) || !Number.isFinite(longitude)) {
         res.statusCode = 400;
         res.setHeader('Content-Type', 'application/json');
         res.end(JSON.stringify({ error: 'q, lat and lon are required', places: [] }));
+        return;
+      }
+
+      if (!apiKey) {
+        try {
+          const places = await textSearchViaNominatim(textQuery, latitude, longitude, radiusM);
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Cache-Control', 'private, max-age=300');
+          res.end(JSON.stringify({ places, error: null, source: 'nominatim' }));
+        } catch (error) {
+          res.statusCode = 502;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.end(JSON.stringify({ error: error?.message || 'keyless place search failed', places: [] }));
+        }
         return;
       }
 
@@ -5559,6 +5689,120 @@ function googlePlacesContextProxy() {
     configurePreviewServer(server) {
       install(server.middlewares);
     },
+  };
+}
+
+/**
+ * Keyless Places fallback.
+ *
+ * Without GOOGLE_MAPS_API_KEY both Places endpoints used to 503, which cost
+ * more than it looks: `/api/google/text-search` is what recovers a landmark
+ * search that geocoding missed ("the Capitol" means the one on screen), and
+ * `/api/google/nearby-places` is what tells the voice assistant what the camera
+ * is actually looking at. Keyless, both fell silent.
+ *
+ * OSM stands in for both, each through the source that fits the question:
+ *   - text-search  → Nominatim, which is built for "this name, near here".
+ *   - nearby-places → Overpass, which is built for "what named features are
+ *     inside this radius" — a question Nominatim has no good answer to.
+ *
+ * Both emit the same `places[]` shape the Google paths do, so no caller can
+ * tell which backend answered.
+ */
+
+/** OSM tags worth surfacing as a place, and the Google-ish type they map to. */
+const OSM_PLACE_TYPES = Object.freeze([
+  ['historic', 'historical_landmark'],
+  ['tourism', 'tourist_attraction'],
+  ['aeroway', 'airport'],
+  ['leisure', 'park'],
+  ['amenity', 'point_of_interest'],
+  ['shop', 'store'],
+  ['building', 'premise'],
+  ['man_made', 'point_of_interest'],
+  ['natural', 'natural_feature'],
+]);
+
+/**
+ * Google-ish `types` for an OSM element, from its tags.
+ *
+ * Types drive `placeContextPriority`, which decides which places the voice
+ * assistant mentions first, so a museum has to outrank a bus shelter here the
+ * same way it would through Google.
+ * @param {object} tags OSM tag bag.
+ * @returns {string[]}
+ */
+export function osmPlaceTypes(tags = {}) {
+  const types = [];
+  for (const [key, type] of OSM_PLACE_TYPES) {
+    const value = String(tags?.[key] ?? '').trim();
+    if (!value || value === 'no') continue;
+    types.push(type);
+    // The tag VALUE is often the more specific answer ("museum", "castle"),
+    // and placeContextPriority looks for exactly those tokens.
+    const specific = value.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+    if (specific && specific !== type) types.push(specific);
+  }
+  if (!types.length) types.push('point_of_interest');
+  return [...new Set(types)].slice(0, 8);
+}
+
+/**
+ * One Overpass element → a place record.
+ * @returns {object|null} null when the element has no name or no position
+ */
+export function overpassElementToPlace(element, originLat, originLon) {
+  const tags = element?.tags || {};
+  const name = String(tags.name || tags['name:en'] || '').trim();
+  if (!name) return null;
+  // Nodes carry lat/lon directly; ways and relations carry a `center` because
+  // the query below asks for `out center`.
+  const latitude = Number(element.lat ?? element.center?.lat);
+  const longitude = Number(element.lon ?? element.center?.lon);
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return null;
+
+  const types = osmPlaceTypes(tags);
+  return {
+    id: element.type && element.id ? `osm:${element.type}:${element.id}` : null,
+    name,
+    address: String(tags['addr:street'] || tags.operator || '').trim() || null,
+    latitude,
+    longitude,
+    distanceM: approximateDistanceM(originLat, originLon, latitude, longitude),
+    primaryType: types[0] || null,
+    types,
+    contextPriority: placeContextPriority(types),
+  };
+}
+
+/** One Nominatim hit → a place record, in the text-search response shape. */
+export function nominatimHitToPlace(hit, originLat, originLon) {
+  const latitude = Number(hit?.lat);
+  const longitude = Number(hit?.lon);
+  const name = String(hit?.namedetails?.name || hit?.name || hit?.display_name || '').split(',')[0].trim();
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || !name) return null;
+
+  const box = Array.isArray(hit?.boundingbox) ? hit.boundingbox.map(Number) : [];
+  // Nominatim's boundingbox is [south, north, west, east]; Places reports a
+  // low/high corner pair, and the caller sizes a grounds disc from it.
+  const viewport = box.length === 4 && box.every(Number.isFinite)
+    ? {
+      low: { latitude: box[0], longitude: box[2] },
+      high: { latitude: box[1], longitude: box[3] },
+    }
+    : null;
+
+  const types = osmPlaceTypes({ [hit?.class]: hit?.type });
+  return {
+    id: hit?.osm_type && hit?.osm_id ? `osm:${hit.osm_type}:${hit.osm_id}` : null,
+    name,
+    address: String(hit?.display_name || '').trim() || null,
+    latitude,
+    longitude,
+    distanceM: approximateDistanceM(originLat, originLon, latitude, longitude),
+    primaryType: types[0] || null,
+    types,
+    viewport,
   };
 }
 
@@ -7407,6 +7651,50 @@ const GEOCODE_RESPONSE_MAX_BYTES = 1024 * 1024;
 const NOMINATIM_MIN_INTERVAL_MS = 1100;
 const NOMINATIM_USER_AGENT = "GodsEyeView/1.0 (https://github.com/bilawalsidhu/gods-eye-view; keyless geocoding fallback)";
 
+// ONE gate for the whole process, deliberately module-scope rather than
+// per-plugin. Nominatim's usage policy is ~1 request/second PER CLIENT, not per
+// endpoint, so the geocode proxy and the keyless Places fallback must queue
+// behind the same serializer — two independent gates would double the real
+// rate and put the deployment on the wrong end of that policy.
+let _nominatimGate = Promise.resolve();
+let _nominatimLastAt = 0;
+
+/** Await the shared Nominatim rate gate, then run `task`. */
+function throughNominatimGate(task) {
+  const queued = _nominatimGate.then(async () => {
+    const wait = NOMINATIM_MIN_INTERVAL_MS - (Date.now() - _nominatimLastAt);
+    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+    _nominatimLastAt = Date.now();
+    return task();
+  });
+  // The gate must keep advancing even when a task rejects, or one failed
+  // upstream call would deadlock every later request behind it.
+  _nominatimGate = queued.then(() => {}, () => {});
+  return queued;
+}
+
+/** Headers every Nominatim call must carry, per its usage policy. */
+function nominatimHeaders(language) {
+  return {
+    'User-Agent': NOMINATIM_USER_AGENT,
+    'Accept-Language': language || 'en',
+    Accept: 'application/json',
+  };
+}
+
+/** Fetch JSON with a timeout and a hard byte cap. */
+async function fetchJsonCapped(url, headers = {}, timeoutMs = GEOCODE_TIMEOUT_MS, maxBytes = GEOCODE_RESPONSE_MAX_BYTES) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { headers, signal: controller.signal });
+    if (!response.ok) throw new Error(`upstream ${response.status}`);
+    return await readResponseJsonCapped(response, maxBytes);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Nominatim's `class`/`type`/`addresstype` vocabulary mapped onto the Google
  * geocode `types` the client reasons about. The client uses these to pick a
@@ -7573,10 +7861,6 @@ function geocodeProxy() {
   const cache = new Map();
   /** @type {Map<string, Promise<object>>} */
   const inflight = new Map();
-  // Serializes Nominatim calls to honor its ~1 req/s policy. Every request
-  // chains onto this promise, so concurrent callers queue instead of bursting.
-  let nominatimGate = Promise.resolve();
-  let lastNominatimAt = 0;
 
   function cacheRead(key) {
     const entry = cache.get(key);
@@ -7600,32 +7884,6 @@ function geocodeProxy() {
     }
   }
 
-  /** Await the Nominatim rate gate, then run `task`. */
-  function throughNominatimGate(task) {
-    const queued = nominatimGate.then(async () => {
-      const wait = NOMINATIM_MIN_INTERVAL_MS - (Date.now() - lastNominatimAt);
-      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-      lastNominatimAt = Date.now();
-      return task();
-    });
-    // The gate must keep advancing even when a task rejects, or one failed
-    // upstream call would deadlock every later geocode behind it.
-    nominatimGate = queued.then(() => {}, () => {});
-    return queued;
-  }
-
-  async function fetchJson(url, headers = {}) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), GEOCODE_TIMEOUT_MS);
-    try {
-      const response = await fetch(url, { headers, signal: controller.signal });
-      if (!response.ok) throw new Error(`upstream ${response.status}`);
-      return await readResponseJsonCapped(response, GEOCODE_RESPONSE_MAX_BYTES);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
   /** Server-brokered Google Geocoding — same response, key never leaves the host. */
   async function geocodeViaGoogle({ address, latlng, bounds, language, region }, key) {
     const query = new URLSearchParams({ key });
@@ -7634,16 +7892,12 @@ function geocodeProxy() {
     if (bounds) query.set('bounds', bounds);
     if (language) query.set('language', language);
     if (region) query.set('region', region);
-    return fetchJson(`https://maps.googleapis.com/maps/api/geocode/json?${query}`);
+    return fetchJsonCapped(`https://maps.googleapis.com/maps/api/geocode/json?${query}`);
   }
 
   /** Keyless OSM Nominatim geocoding, re-shaped into the Google response. */
   async function geocodeViaNominatim({ address, latlng, bounds, language }) {
-    const headers = {
-      'User-Agent': NOMINATIM_USER_AGENT,
-      'Accept-Language': language || 'en',
-      Accept: 'application/json',
-    };
+    const headers = nominatimHeaders(language);
 
     let hits;
     if (latlng) {
@@ -7658,7 +7912,7 @@ function geocodeProxy() {
         zoom: '18',
       });
       const body = await throughNominatimGate(
-        () => fetchJson(`https://nominatim.openstreetmap.org/reverse?${query}`, headers),
+        () => fetchJsonCapped(`https://nominatim.openstreetmap.org/reverse?${query}`, headers),
       );
       hits = body && !body.error ? [body] : [];
     } else {
@@ -7677,7 +7931,7 @@ function geocodeProxy() {
         query.set('bounded', '0');
       }
       const body = await throughNominatimGate(
-        () => fetchJson(`https://nominatim.openstreetmap.org/search?${query}`, headers),
+        () => fetchJsonCapped(`https://nominatim.openstreetmap.org/search?${query}`, headers),
       );
       hits = Array.isArray(body) ? body : [];
     }

@@ -138,18 +138,20 @@ test('a routed request reaches the real proxy handler', async () => {
   });
 });
 
-test('keyless endpoints report a missing key instead of failing the request pipeline', async () => {
-  const priorFirms = process.env.FIRMS_MAP_KEY;
-  delete process.env.FIRMS_MAP_KEY;
+test('a still-key-gated endpoint reports the missing key rather than failing the pipeline', async () => {
+  // OpenAI is metered, so voice genuinely cannot degrade to a keyless source —
+  // unlike fires, geocoding and places, which now have OSM/NASA fallbacks and
+  // no longer have a no-key state at all. What must hold is that the missing
+  // key produces a structured answer instead of an exception through the host.
+  const priorOpenAi = process.env.OPENAI_API_KEY;
+  delete process.env.OPENAI_API_KEY;
   try {
     await withApiServer(async (get) => {
-      const { response, text } = await get('/api/firms?bbox=-1,-1,1,1');
-      // A deployment configured without the optional key must still get a
-      // structured answer the layer can render as "KEY REQUIRED".
+      const { response, text } = await get('/api/realtime/token');
       assert.equal(response.status, 503);
-      assert.equal(JSON.parse(text).error, 'no_key');
+      assert.match(JSON.parse(text).error, /OPENAI_API_KEY/);
     });
   } finally {
-    if (priorFirms !== undefined) process.env.FIRMS_MAP_KEY = priorFirms;
+    if (priorOpenAi !== undefined) process.env.OPENAI_API_KEY = priorOpenAi;
   }
 });
