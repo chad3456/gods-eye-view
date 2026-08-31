@@ -78,19 +78,30 @@ The dev server binds to **localhost** — your keys stay on your machine. Sharin
 
 **macOS shortcut:** `./scripts/dev-fresh.sh` clears the Vite cache and pulls your keys straight from the Keychain.
 
-### 🗺️ No Google Maps key? Run keyless
+### 🗺️ No keys? Everything below runs anyway
 
-`GOOGLE_MAPS_API_KEY` is optional. Without it the app skips the photoreal
-tileset and boots on **Esri World Imagery** (keyless global aerial) draped on
-keyless Re:Earth terrain, while place search, voice place resolution and
-annotation anchoring fall back to **OSM Nominatim** through the same-origin
-`/api/geocode` proxy.
+Every premium dependency now has a keyless fallback, so the app is fully usable
+with **zero keys and zero signups**:
 
-What you give up is the photogrammetric 3D mesh and Google-grade geocoding.
-Every data layer — flights, ships, satellites, earthquakes, CCTV, radio,
-traffic, fires, cables, installations — is untouched; they were already keyless
-or server-brokered. Add the key later and photoreal tiles plus Google geocoding
-switch back on with no code change.
+| Needs a key | Keyless fallback |
+|---|---|
+| Google Photorealistic 3D Tiles | **Esri World Imagery** aerial on keyless Re:Earth terrain |
+| Bing Aerial / Labels *(Cesium ion)* | **Esri Aerial / Esri Labels** |
+| Google Geocoding | **OSM Nominatim** via `/api/geocode` |
+| Google Places (landmark + nearby) | **Nominatim** and **Overpass**, same response shape |
+| NASA FIRMS *(`FIRMS_MAP_KEY`)* | **FIRMS public archive** — the same VIIRS detections, real FRP |
+| OpenAI HUD summary | **Composed locally** from the same place labels |
+| TomTom traffic | Built-in flow simulation |
+
+What you give up is the photogrammetric 3D mesh, Google-grade geocoding, and a
+slower fire refresh. Add any key later and that path switches back with no code
+change.
+
+**The two real gaps.** 🎙️ **Voice control** needs `OPENAI_API_KEY` — mapping
+free-form speech onto the app's tool calls needs a model, and no free stand-in
+does that job, so it is off rather than degraded. 🚢 **Live ships** needs a
+(free) AISStream key, and its websocket feed can't be held open on serverless
+regardless.
 
 ### ☁️ Deploy it
 
@@ -203,7 +214,7 @@ Thirteen live layers. **Ten of them need nothing at all** — no key, no account
 
 | Layer | What you get | Source | Auth |
 |-------|--------------|--------|------|
-| 🗺️ **Map Stack** | Google Photorealistic 3D, Bing aerial, OSM | Google / Ion / OSM | 🔴 Google (required) · 🟡 ion for Bing · 🟢 OSM |
+| 🗺️ **Map Stack** | Google Photorealistic 3D, Bing aerial/labels, Esri aerial/labels, OSM | Google / Ion / Esri / OSM | 🔴 Google for photoreal · 🟡 ion for Bing · 🟢 Esri + OSM |
 | ✈️ **Live Flights** | Thousands of live aircraft + route history | OpenSky + adsb.lol | 🟢 (🟡 optional for more polling credits) |
 | 🎖️ **Military Flights** | ADS-B military traffic in amber | adsb.lol | 🟢 |
 | 🚢 **Live Vessels** | Thousands of ships worldwide | AISStream | 🟡 |
@@ -213,7 +224,7 @@ Thirteen live layers. **Ten of them need nothing at all** — no key, no account
 | 📹 **CCTV Mesh** | ~800 public cameras projected *into* the 3D space — Austin · California (Caltrans) · London (TfL). Positions are published; poses are estimated priors **you calibrate by dragging a gizmo on the camera itself** | City APIs | 🟢 |
 | 📻 **Radio** | Geolocated world radio with an **analog tuner** — drag the needle across up to 750 stations and the globe flies to each broadcaster | Radio Browser / broadcasters | 🟢 |
 | 🚲 **Bikeshare** | Live station availability | GBFS | 🟢 |
-| 🔥 **Active Fires** | Live NASA FIRMS detections, trailing 24h | NASA FIRMS | 🟡 |
+| 🔥 **Active Fires** | Live NASA FIRMS detections, trailing 24h | NASA FIRMS | 🟢 (🟡 key buys faster refresh + quota readout) |
 | 🚀 **Space Missions** | Rolling 30-day launches with payload, stage, and recovery detail | Launch Library 2 | 🟢 (🟡 optional token raises the allowance) |
 | 🎖️ **Mapped Installations** | Viewport-bounded military-site context from community mapping — incomplete by nature, and labeled that way | OpenStreetMap | 🟢 |
 

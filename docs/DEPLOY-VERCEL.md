@@ -38,19 +38,31 @@ independent, and a missing key degrades one layer rather than breaking the app.
 The upstream project treats `GOOGLE_MAPS_API_KEY` as required. On this branch
 it is optional, and a keyless deployment gets:
 
-| | Keyed (Google) | Keyless |
+| | Keyed | Keyless fallback |
 |---|---|---|
 | Basemap | Google Photorealistic 3D Tiles | **Esri World Imagery** aerial, draped on keyless Re:Earth terrain |
-| Terrain | From the photoreal mesh | Re:Earth global ellipsoidal terrain (keyless) |
+| Labelled basemap | Bing Labels (Cesium ion) | **Esri Labels** — the same aerial with the Esri reference overlay |
+| Terrain | Cesium World Terrain (ion) | Re:Earth global ellipsoidal terrain |
 | Place search | Google Geocoding | **OSM Nominatim** via `/api/geocode` |
-| Voice place resolution | Google Geocoding + Places | Nominatim (Places recovery is skipped) |
+| Landmark recovery | Google Places Text Search | **Nominatim**, same `places[]` shape |
+| Nearby places | Google Places Nearby | **Overpass**, same `places[]` shape |
+| Active fires | NASA FIRMS API (`FIRMS_MAP_KEY`) | **FIRMS public archive** — the same VIIRS detections, real FRP |
+| HUD summary | OpenAI | **Composed locally** from the same labels |
 | Everything else | — | Unchanged |
 
-What you lose is the photogrammetric 3D mesh — buildings are flat imagery on
-terrain rather than a photoreal model — and Google's geocoding quality. Every
-data layer (flights, ships, satellites, earthquakes, CCTV, radio, traffic,
-fires, cables, installations) is unaffected: they were already keyless or
-server-brokered.
+What you actually lose keyless is the photogrammetric 3D mesh (buildings are
+imagery on terrain rather than a photoreal model), Google's geocoding quality,
+and a slower fire refresh. Every data layer — flights, satellites, earthquakes,
+CCTV, radio, traffic, cables, installations, fires — runs.
+
+Two things have **no keyless equivalent** and are genuinely off without a key:
+
+- **Voice control** (`OPENAI_API_KEY`). The mic maps free-form speech onto the
+  app's tool calls, which needs a model. There is no free stand-in that does
+  that job, so voice is unavailable rather than degraded.
+- **Live ships** (`AISSTREAM_API_KEY`). The key is free, but the feed is a
+  persistent websocket that a serverless instance cannot hold open anyway —
+  see the limitations below.
 
 The basemap is switchable at runtime from the **MAP STACK** chips — the keyless
 build boots on **Esri Aerial** and can move to **OSM** without a reload.
@@ -76,9 +88,9 @@ All optional. Set them under **Project → Settings → Environment Variables**.
 |---|---|---|
 | `GOOGLE_MAPS_API_KEY` | **Browser** | Keyless mode (above) |
 | `CESIUM_ION_TOKEN` | **Browser** | Bing Aerial / Bing Labels stacks stay disabled |
-| `OPENAI_API_KEY` | Server | Voice control and the AI HUD summary are unavailable |
+| `OPENAI_API_KEY` | Server | Voice control is unavailable; the HUD summary is composed locally instead |
 | `AISSTREAM_API_KEY` | Server | Live ships layer is empty — **see the caveat below** |
-| `FIRMS_MAP_KEY` | Server | Active-fires layer reads "KEY REQUIRED" |
+| `FIRMS_MAP_KEY` | Server | Fires still run from NASA's public archive; the key buys a faster refresh and the quota readout |
 | `TOMTOM_API_KEY` | Server | Traffic layer runs its built-in simulation |
 | `OPENSKY_CLIENT_ID` / `OPENSKY_CLIENT_SECRET` | Server | Flights poll anonymously (rate-limited) |
 | `LL2_API_TOKEN` | Server | Lower space-missions request allowance |

@@ -33,6 +33,13 @@ export const MAP_STACKS = [
     requiresIon: false,
   },
   {
+    id: 'esri-labels',
+    label: 'Esri Labels',
+    shortLabel: 'Labels',
+    kind: 'esri-labels',
+    requiresIon: false,
+  },
+  {
     id: 'osm',
     label: 'OSM',
     shortLabel: 'OSM',
@@ -57,6 +64,13 @@ const ESRI_WORLD_IMAGERY_CREDIT = 'Imagery © Esri, Maxar, Earthstar Geographics
 // which Cesium renders as holes, so the provider is capped here and the globe
 // simply upsamples the last real level when the camera pushes closer.
 const ESRI_WORLD_IMAGERY_MAX_LEVEL = 19;
+
+// Keyless labelled imagery: Esri's reference overlay (place names, boundaries,
+// roads) drawn ON TOP of the aerial base. This is the keyless answer to the
+// ion-gated "Bing Labels" stack — the reason anyone picks a labelled aerial is
+// to read the ground, not because it is Bing.
+const ESRI_REFERENCE_URL = 'https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}';
+const ESRI_REFERENCE_MAX_LEVEL = 13;
 
 // Stack the controller falls back to when the photoreal tileset is absent —
 // either because no GOOGLE_MAPS_API_KEY was configured or because the tileset
@@ -93,6 +107,14 @@ export class MapStackController {
     this._onError = onError;
     this._activeId = initialStack;
     this._imageryLayer = null;
+    /**
+     * Every imagery layer the active stack installed, base first.
+     *
+     * Most stacks are one layer; a labelled stack is a base plus a reference
+     * overlay. `_imageryLayer` stays as the BASE for existing readers.
+     * @type {Array<Cesium.ImageryLayer>}
+     */
+    this._imageryLayers = [];
     this._imageryProviders = new Map();
     this._isSwitching = false;
     this._lastError = null;
@@ -279,8 +301,17 @@ export class MapStackController {
     if (gen != null && gen !== this._switchGen) return;
     this._removeImageryLayer();
 
-    this._imageryLayer = new Cesium.ImageryLayer(provider);
-    this.viewer.imageryLayers.add(this._imageryLayer, 0);
+    // A stack may be a single provider or an ordered base→overlay list; the
+    // labelled keyless stack is the latter. Normalizing to an array here keeps
+    // teardown symmetrical — every layer this method added is removed by
+    // `_removeImageryLayer`, whatever the stack's shape.
+    const providers = Array.isArray(provider) ? provider : [provider];
+    this._imageryLayers = providers.map((entry, index) => {
+      const layer = new Cesium.ImageryLayer(entry);
+      this.viewer.imageryLayers.add(layer, index);
+      return layer;
+    });
+    this._imageryLayer = this._imageryLayers[0] || null;
 
     if (this.googleTileset) this.googleTileset.show = false;
     this.viewer.scene.globe.show = true;
@@ -301,6 +332,22 @@ export class MapStackController {
         maximumLevel: ESRI_WORLD_IMAGERY_MAX_LEVEL,
         credit: ESRI_WORLD_IMAGERY_CREDIT,
       });
+    } else if (stack.kind === 'esri-labels') {
+      // Two providers: the aerial base, then the reference overlay above it.
+      // Returned as an array so `_activateGlobeStack` adds them in order —
+      // a single blended provider is not a thing Cesium offers.
+      provider = [
+        new Cesium.UrlTemplateImageryProvider({
+          url: ESRI_WORLD_IMAGERY_URL,
+          maximumLevel: ESRI_WORLD_IMAGERY_MAX_LEVEL,
+          credit: ESRI_WORLD_IMAGERY_CREDIT,
+        }),
+        new Cesium.UrlTemplateImageryProvider({
+          url: ESRI_REFERENCE_URL,
+          maximumLevel: ESRI_REFERENCE_MAX_LEVEL,
+          credit: ESRI_WORLD_IMAGERY_CREDIT,
+        }),
+      ];
     } else if (stack.kind === 'osm') {
       provider = new Cesium.OpenStreetMapImageryProvider({
         url: 'https://tile.openstreetmap.org/',
@@ -315,8 +362,10 @@ export class MapStackController {
   }
 
   _removeImageryLayer() {
-    if (!this._imageryLayer) return;
-    this.viewer.imageryLayers.remove(this._imageryLayer, false);
+    for (const layer of this._imageryLayers) {
+      this.viewer.imageryLayers.remove(layer, false);
+    }
+    this._imageryLayers = [];
     this._imageryLayer = null;
   }
 

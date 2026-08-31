@@ -5022,10 +5022,27 @@ function openAiRealtimeProxy() {
       if (!enforceOptInRateLimit(openAiRateLimiter(), req, res)) return;
 
       const apiKey = process.env.OPENAI_API_KEY;
+
       if (!apiKey) {
-        res.statusCode = 503;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ error: 'OPENAI_API_KEY is not set' }));
+        // Keyless: compose the line from the same labels the model would have
+        // chosen between. The HUD keeps a place-named summary instead of
+        // falling back to its coordinate line.
+        try {
+          const body = await readRequestBody(req, 64 * 1024);
+          const summary = composeLocalHudSummary(JSON.parse(body || '{}'));
+          res.statusCode = summary ? 200 : 422;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.end(JSON.stringify({
+            summary: summary || null,
+            source: 'local',
+            error: summary ? null : 'no usable labels for a local summary',
+          }));
+        } catch (error) {
+          res.statusCode = 400;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ error: error?.message || 'invalid summary context' }));
+        }
         return;
       }
 
@@ -5285,6 +5302,64 @@ function extractOpenAiResponseText(data) {
     .map((part) => part?.text || part?.output_text || '')
     .join(' ')
     .trim();
+}
+
+/**
+ * Compose the HUD summary line locally, from the labels the client already
+ * sent — the keyless stand-in for the OpenAI call.
+ *
+ * The model's whole job on this endpoint is to pick the clearest of the
+ * supplied labels and say it in five words. It is explicitly forbidden from
+ * inferring anything from coordinates or inventing a place, which means the
+ * output is a SELECTION from the input, not generation — and a selection is
+ * something deterministic code can do without a metered API.
+ *
+ * Priority mirrors the model instructions: the clearest named place first,
+ * then the street that locates it, then one enabled layer when there is room.
+ * Nearby places are the fallback when the basemap gave no place label.
+ *
+ * @param {{placeLabels?: string[], streetLabels?: string[],
+ *   nearbyPlaceLabels?: string[], enabledLayerLabels?: string[]}} context
+ * @returns {string} at most five words, or '' when there is nothing to say
+ */
+export function composeLocalHudSummary(context = {}) {
+  const clean = (values) => (Array.isArray(values) ? values : [])
+    .map((value) => String(value ?? '').replace(/[^\p{L}\p{N}\s-]/gu, ' ').trim())
+    .filter(Boolean);
+
+  const places = clean(context.placeLabels);
+  const streets = clean(context.streetLabels);
+  const nearby = clean(context.nearbyPlaceLabels);
+  const layers = clean(context.enabledLayerLabels);
+
+  // Longest place label first: "San Francisco" locates the view better than
+  // "CA", and the basemap returns both.
+  const place = [...places].sort((a, b) => b.length - a.length)[0] || nearby[0] || '';
+  const street = streets[0] || '';
+  const layer = layers[0] || '';
+
+  const words = [];
+  /**
+   * Append a phrase only if ALL of it fits. Half a name is worse than none:
+   * "Live Flights" clipped to "Live" reads as a broken word, not a shorter one.
+   * @returns {boolean} whether the phrase was taken
+   */
+  const push = (text) => {
+    const parts = String(text).split(/\s+/).filter(Boolean);
+    if (!parts.length || words.length + parts.length > 5) return false;
+    words.push(...parts);
+    return true;
+  };
+
+  // The place is the one field allowed to clip, because it is the line's
+  // subject: a five-word place name is still the answer to "where am I".
+  for (const word of String(place).split(/\s+/).filter(Boolean)) {
+    if (words.length < 5) words.push(word);
+  }
+  if (street) push(street);
+  if (layer) push(layer);
+
+  return words.slice(0, 5).join(' ');
 }
 
 function toFiveWordHudSummary(value) {
