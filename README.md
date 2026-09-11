@@ -97,11 +97,18 @@ What you give up is the photogrammetric 3D mesh, Google-grade geocoding, and a
 slower fire refresh. Add any key later and that path switches back with no code
 change.
 
-**The two real gaps.** 🎙️ **Voice control** needs `OPENAI_API_KEY` — mapping
+🚢 **Ships** fall back to **Digitraffic** (keyless HTTP, CC BY 4.0) — real
+vessels, but Baltic and Finnish waters only. Global AIS needs a free AISStream
+key *and* a long-lived host, because its websocket can't be held open on
+serverless.
+
+**The one real gap.** 🎙️ **Voice control** needs `OPENAI_API_KEY` — mapping
 free-form speech onto the app's tool calls needs a model, and no free stand-in
-does that job, so it is off rather than degraded. 🚢 **Live ships** needs a
-(free) AISStream key, and its websocket feed can't be held open on serverless
-regardless.
+does that job, so it is off rather than degraded.
+
+**Is a feed down?** `curl https://your-deploy/api/health` probes every upstream
+and reports which answered, which layer each stands for, and whether a
+`refused`/`throttled` row means you need a key or just need to wait.
 
 ### ☁️ Deploy it
 

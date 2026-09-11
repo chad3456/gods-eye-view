@@ -4839,8 +4839,53 @@ function aisLiveProxy() {
   function install(middlewares) {
     middlewares.use('/api/ais-live', async (req, res) => {
       try {
-        ensureAisStreamConnection();
         const incoming = new URL(req.url || '', 'http://localhost');
+
+        // No AISStream key: serve the keyless HTTP feed rather than reporting
+        // a missing credential. Note this branch does NOT open a socket — on a
+        // serverless host a socket could not be held open anyway, which is the
+        // whole reason this path exists.
+        if (!String(process.env.AISSTREAM_API_KEY || '').trim()) {
+          if (incoming.pathname === '/track' || incoming.pathname.startsWith('/track/')) {
+            // Track history needs an accumulating process; an HTTP poll has no
+            // past. Answered explicitly so the caller does not read an empty
+            // list as "this vessel has not moved".
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-store');
+            res.end(JSON.stringify({
+              mmsi: String(incoming.searchParams.get('mmsi') || '').trim(),
+              samples: [],
+              source: 'Digitraffic (no accumulated track without AISSTREAM_API_KEY)',
+              retainedSec: 0,
+            }));
+            return;
+          }
+
+          const maxRowsKeyless = clampInt(incoming.searchParams.get('maxRows'), 1, AISSTREAM_CACHE_MAX, AISSTREAM_CACHE_MAX);
+          const rows = (await digitrafficRows()).slice(0, maxRowsKeyless);
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.end(JSON.stringify({
+            rows,
+            source: 'Digitraffic — Finnish Transport Infrastructure Agency (CC BY 4.0)',
+            // 'live' because it IS live; the layer renders instead of showing a
+            // dead-feed chip. Coverage is reported separately so nothing here
+            // claims to be global.
+            status: 'live',
+            error: null,
+            refreshing: false,
+            regional: true,
+            coverage: 'Baltic Sea and Finnish waters',
+            newestPositionAt: newestAisPositionAt(rows),
+            lastMessageAt: Date.now(),
+            staleAfterMs: DIGITRAFFIC_TTL_MS * 4,
+          }));
+          return;
+        }
+
+        ensureAisStreamConnection();
 
         // Track sub-route MUST be handled before the rows snapshot — this
         // mount prefix-matches every subpath, so without this branch
@@ -8115,6 +8160,206 @@ function geocodeProxy() {
 }
 
 
+
+
+// ---------------------------------------------------------------------------
+// Keyless AIS fallback (Digitraffic)
+// ---------------------------------------------------------------------------
+//
+// The live-vessels layer is fed by an AISStream websocket. The key is free, but
+// the transport is the problem: a websocket has to be HELD OPEN to accumulate
+// positions, and a serverless instance is frozen between invocations and
+// discarded when idle. So on a serverless host the ships layer is empty no
+// matter what key is configured — this is an architecture mismatch, not a
+// missing credential.
+//
+// Digitraffic (Finnish Transport Infrastructure Agency, CC BY 4.0) publishes
+// AIS as plain HTTP JSON with no key at all, which a serverless function CAN
+// poll. The trade is honest and unavoidable: coverage is the Baltic and Finnish
+// waters, not the globe. Real ships in one sea beats an empty ocean everywhere,
+// and the response says which it is so nothing claims global coverage.
+//
+// Preference order is unchanged where it can be honoured: a configured
+// AISSTREAM_API_KEY on a long-lived host still wins, because it is global.
+const DIGITRAFFIC_LOCATIONS_URL = 'https://meri.digitraffic.fi/api/ais/v1/locations';
+const DIGITRAFFIC_VESSELS_URL = 'https://meri.digitraffic.fi/api/ais/v1/vessels';
+// Digitraffic asks every caller to identify itself with this header.
+const DIGITRAFFIC_USER = 'gods-eye-view/1.0 (+https://github.com/bilawalsidhu/gods-eye-view)';
+const DIGITRAFFIC_TTL_MS = 30_000;
+const DIGITRAFFIC_TIMEOUT_MS = 15_000;
+const DIGITRAFFIC_MAX_BYTES = 12 * 1024 * 1024;
+
+/**
+ * AIS transmits "value unavailable" as in-band magic numbers rather than null.
+ * Passed through raw they render as ships doing 102 knots on a heading of 511
+ * degrees, so each one has to become null at the boundary.
+ */
+const AIS_SOG_UNAVAILABLE = 102.3;
+const AIS_COG_UNAVAILABLE = 360;
+const AIS_HEADING_UNAVAILABLE = 511;
+
+/** ITU ship-type code → the label the vessel card shows. */
+const AIS_SHIP_TYPE_LABELS = Object.freeze([
+  [[20, 29], 'Wing in ground'],
+  [[30, 30], 'Fishing'],
+  [[31, 32], 'Towing'],
+  [[33, 35], 'Special operations'],
+  [[36, 36], 'Sailing'],
+  [[37, 37], 'Pleasure craft'],
+  [[40, 49], 'High-speed craft'],
+  [[50, 50], 'Pilot vessel'],
+  [[51, 51], 'Search and rescue'],
+  [[52, 52], 'Tug'],
+  [[53, 53], 'Port tender'],
+  [[55, 55], 'Law enforcement'],
+  [[58, 58], 'Medical transport'],
+  [[60, 69], 'Passenger'],
+  [[70, 79], 'Cargo'],
+  [[80, 89], 'Tanker'],
+]);
+
+/**
+ * Human label for an ITU ship-type code.
+ * @param {number|string|null|undefined} code
+ * @returns {string} '' when the code is absent or unrecognised
+ */
+export function aisShipTypeLabel(code) {
+  const value = Number(code);
+  if (!Number.isFinite(value) || value <= 0) return '';
+  for (const [[low, high], label] of AIS_SHIP_TYPE_LABELS) {
+    if (value >= low && value <= high) return label;
+  }
+  return 'Other';
+}
+
+/** Strip an AIS in-band unavailable sentinel, returning null instead. */
+function aisMeasure(value, unavailable) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return null;
+  // Compared with a tolerance because SOG arrives as a float.
+  if (Math.abs(number - unavailable) < 0.05) return null;
+  return number;
+}
+
+/**
+ * Join Digitraffic's locations and vessel-metadata feeds into the row shape
+ * the live-vessels layer already consumes.
+ *
+ * The two feeds are separate endpoints keyed by MMSI: locations move every few
+ * seconds, names and ship types almost never. A vessel with a position but no
+ * metadata is still rendered (as its MMSI) rather than dropped — position is
+ * the thing the layer exists to show.
+ *
+ * @param {object} locations GeoJSON FeatureCollection from /ais/v1/locations
+ * @param {object|Array} vessels Array (or {vessels:[…]}) from /ais/v1/vessels
+ * @returns {Array<object>} rows, newest position first
+ */
+export function digitrafficAisRows(locations, vessels) {
+  const metadata = new Map();
+  const vesselList = Array.isArray(vessels) ? vessels : (Array.isArray(vessels?.vessels) ? vessels.vessels : []);
+  for (const vessel of vesselList) {
+    const mmsi = String(vessel?.mmsi ?? '').trim();
+    if (mmsi) metadata.set(mmsi, vessel);
+  }
+
+  const features = Array.isArray(locations?.features) ? locations.features : [];
+  const rows = [];
+  for (const feature of features) {
+    const coordinates = feature?.geometry?.coordinates;
+    const lon = Number(Array.isArray(coordinates) ? coordinates[0] : NaN);
+    const lat = Number(Array.isArray(coordinates) ? coordinates[1] : NaN);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+    // A position outside the valid range is corrupt, not merely unusual.
+    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) continue;
+
+    const mmsi = String(feature?.mmsi ?? feature?.properties?.mmsi ?? '').trim();
+    const props = feature?.properties || {};
+    const vessel = metadata.get(mmsi) || {};
+
+    // Digitraffic timestamps are epoch MILLISECONDS; the row contract is
+    // SECONDS. Getting this wrong puts every position in 1970 and the layer
+    // discards the lot as impossibly stale.
+    const epochMs = Number(props.timestampExternal ?? props.timestamp);
+    const epochSec = Number.isFinite(epochMs) ? Math.floor(epochMs / 1000) : null;
+
+    const name = String(vessel.name ?? '').trim();
+    rows.push({
+      lat,
+      lon,
+      mmsi,
+      name: name || (mmsi ? `MMSI ${mmsi}` : 'VESSEL'),
+      imo: String(vessel.imo ?? '') || '',
+      type: aisShipTypeLabel(vessel.shipType),
+      destination: String(vessel.destination ?? '').trim(),
+      speed: aisMeasure(props.sog, AIS_SOG_UNAVAILABLE),
+      course: aisMeasure(props.cog, AIS_COG_UNAVAILABLE),
+      heading: aisMeasure(props.heading, AIS_HEADING_UNAVAILABLE),
+      last_position_epoch: epochSec,
+      last_position_UTC: Number.isFinite(epochMs) ? new Date(epochMs).toISOString() : '',
+    });
+  }
+
+  // Freshest first, so a client row cap keeps the most current positions.
+  rows.sort((a, b) => (b.last_position_epoch ?? 0) - (a.last_position_epoch ?? 0));
+  return rows;
+}
+
+/** @type {?{at: number, rows: Array<object>}} */
+let _digitrafficCache = null;
+
+/**
+ * Drop the cached Digitraffic snapshot.
+ *
+ * The cache is module-scope on purpose — one process polls one feed, and that
+ * is also true per instance on a serverless host. Tests need to cross that
+ * boundary, so they get an explicit reset rather than the cache being moved
+ * into a closure it does not belong in.
+ */
+export function _resetDigitrafficCacheForTest() {
+  _digitrafficCache = null;
+  _digitrafficInflight = null;
+}
+/** @type {?Promise<Array<object>>} */
+let _digitrafficInflight = null;
+
+/**
+ * Poll Digitraffic for vessel rows, cached and single-flighted.
+ *
+ * Both feeds are fetched together because a position without its name is a
+ * worse card than a slightly older name, and they are cheap relative to the
+ * 30 s cache. A metadata failure is survivable and degrades to MMSI labels;
+ * a locations failure is not, and throws.
+ * @returns {Promise<Array<object>>}
+ */
+function digitrafficRows() {
+  if (_digitrafficCache && Date.now() - _digitrafficCache.at < DIGITRAFFIC_TTL_MS) {
+    return Promise.resolve(_digitrafficCache.rows);
+  }
+  if (_digitrafficInflight) return _digitrafficInflight;
+
+  const headers = { 'Digitraffic-User': DIGITRAFFIC_USER, Accept: 'application/json' };
+  const load = async (url) => {
+    const response = await fetch(url, { headers, signal: AbortSignal.timeout(DIGITRAFFIC_TIMEOUT_MS) });
+    if (!response.ok) throw new Error(`digitraffic ${response.status}`);
+    return readResponseJsonCapped(response, DIGITRAFFIC_MAX_BYTES);
+  };
+
+  _digitrafficInflight = (async () => {
+    const [locations, vessels] = await Promise.all([
+      load(DIGITRAFFIC_LOCATIONS_URL),
+      // Names are a nicety; positions are the layer.
+      load(DIGITRAFFIC_VESSELS_URL).catch((error) => {
+        console.warn('[ais-live] digitraffic vessel metadata unavailable:', error?.message || error);
+        return [];
+      }),
+    ]);
+    const rows = digitrafficAisRows(locations, vessels);
+    _digitrafficCache = { at: Date.now(), rows };
+    return rows;
+  })().finally(() => { _digitrafficInflight = null; });
+
+  return _digitrafficInflight;
+}
 
 // ---------------------------------------------------------------------------
 // Upstream health probe

@@ -60,9 +60,11 @@ Two things have **no keyless equivalent** and are genuinely off without a key:
 - **Voice control** (`OPENAI_API_KEY`). The mic maps free-form speech onto the
   app's tool calls, which needs a model. There is no free stand-in that does
   that job, so voice is unavailable rather than degraded.
-- **Live ships** (`AISSTREAM_API_KEY`). The key is free, but the feed is a
-  persistent websocket that a serverless instance cannot hold open anyway —
-  see the limitations below.
+- **Global live ships** (`AISSTREAM_API_KEY`). The key is free, but the feed is
+  a persistent websocket a serverless instance cannot hold open. Keyless, the
+  layer falls back to **Digitraffic** (Finnish Transport Infrastructure Agency,
+  CC BY 4.0) polled over plain HTTP — real ships, no key, **Baltic and Finnish
+  waters only**. Global coverage needs a long-lived host; see below.
 
 The basemap is switchable at runtime from the **MAP STACK** chips — the keyless
 build boots on **Esri Aerial** and can move to **OSM** without a reload.
@@ -109,13 +111,17 @@ load the page.
 
 These are properties of the platform, not bugs in the port.
 
-**Live AIS ships (`/api/ais-live`) will not work.** The layer is fed by a
-persistent websocket to AISStream that accumulates vessel positions in memory.
-A serverless instance is frozen between invocations and discarded after idle,
-so the socket cannot stay open. The endpoint answers with an empty/stale
-result. Every other layer is request/response and works normally. To get live
-ships, run the app on a host with a long-lived process (a small VM, Fly.io,
-Railway, Render) using `npm run dev` or `vite preview`.
+**Global AIS ships need a long-lived process.** AISStream is a persistent
+websocket that accumulates vessel positions in memory; a serverless instance is
+frozen between invocations and discarded after idle, so the socket cannot stay
+open — this is an architecture mismatch, not a missing key.
+
+Keyless, `/api/ais-live` falls back to Digitraffic over HTTP, which a function
+*can* poll: you get real ships in the Baltic and Finnish waters, labelled as
+regional in the response (`regional: true`, `coverage`). Vessel *track history*
+is unavailable on that path (an HTTP poll has no past) and says so rather than
+returning an empty list. For global ships, run on a host with a long-lived
+process (a small VM, Fly.io, Railway, Render) with `AISSTREAM_API_KEY` set.
 
 **Caches warm per instance.** Each proxy's in-memory and on-disk caches
 (`/tmp`) belong to one instance and are lost when it recycles, so upstream hit
@@ -135,14 +141,38 @@ your plan allows it.
 
 ## Verifying a deployment
 
+**One command tells you everything.** `/api/health` probes every upstream the
+app uses and reports which answered, so an empty layer is never ambiguous:
+
 ```bash
 BASE=https://your-project.vercel.app
+curl -s "$BASE/api/health" | jq -r '"\(.status)  (\(.summary.ok)/\(.summary.total))",
+  (.services[] | "  \(if .ok then "OK " else "BAD" end)  \(.label)  \(.state)")'
+```
 
+A row reads `refused` / `throttled` when the service is up and declining us
+(key, quota, rate limit — usually actionable), and `timeout` /
+`upstream-down` / `unreachable` when the service itself is broken (just wait).
+A `bad-payload` row means a 200 carrying an error page, which several of these
+feeds do under load. Each row names the layer it stands for, and services with
+an optional key report whether it is set and what it would buy.
+
+Spot checks for individual paths:
+
+```bash
 curl -s "$BASE/api/geocode?address=Austin" | head -c 300   # keyless geocoding
 curl -s "$BASE/api/tomtom/status"                          # {"hasKey":false,...}
-curl -s "$BASE/api/celestrak/active" | head -c 120          # satellite TLEs
+curl -s "$BASE/api/celestrak/stations" | head -c 120        # satellite TLEs
+curl -s "$BASE/api/ais-live" | head -c 200                 # keyless regional ships
 curl -s -o /dev/null -w '%{http_code}\n' "$BASE/api/nope"   # 404 from the router
 ```
+
+**Satellite tracking** is keyless end to end: CelesTrak orbital elements plus
+local SGP4 propagation in the browser. If the sky is empty, check the
+`celestrak` row above — `throttled` there means the deployment is being rate
+limited rather than broken. In the browser console,
+`__godsEyeView.satelliteGroups()` reports which CelesTrak group each tier
+resolved to, including the Earth-observation tier that probes candidates.
 
 In the browser, the console logs
 `[Init] No GOOGLE_MAPS_API_KEY — running keyless` when the keyless path is
