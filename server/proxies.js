@@ -1563,7 +1563,26 @@ function celestrakProxy() {
           // went out routing into the catch's send): writeHead after headersSent
           // throws "Cannot set headers after they are sent".
           if (res.headersSent) return;
-          res.writeHead(status, { 'Content-Type': 'text/plain', 'x-tle-cache': cacheStatus });
+          res.writeHead(status, {
+            'Content-Type': 'text/plain',
+            'x-tle-cache': cacheStatus,
+            // Orbital elements are the app's most cacheable feed and its most
+            // fan-out-prone request: the client asks for SEVEN groups on every
+            // cold load. The proxy's own cache is per-process, so on a
+            // serverless host every new instance re-fetched all seven — and
+            // CelesTrak asks callers not to re-fetch GP data more than about
+            // every 2 h and throttles the ones that do. `s-maxage` moves the
+            // cache in front of the instances, so one upstream fetch serves
+            // every visitor for the TTL however many instances exist.
+            //
+            // `stale-while-revalidate` is the part that keeps satellites on
+            // screen: a CelesTrak outage at refresh time serves yesterday's
+            // elements (SGP4 degrades gracefully over days) instead of an
+            // empty sky. Browser max-age stays short because the layer polls.
+            'Cache-Control': status === 200
+              ? `public, max-age=900, s-maxage=${Math.floor(TLE_TTL_MS / 1000)}, stale-while-revalidate=86400`
+              : 'no-store',
+          });
           res.end(body);
         };
         try {
@@ -2333,7 +2352,16 @@ function terrainHeightsProxy() {
       server.middlewares.use('/api/terrain/heights', async (req, res) => {
         const send = (status, bodyObj) => {
           if (res.headersSent) return;
-          res.writeHead(status, { 'Content-Type': 'application/json' });
+          res.writeHead(status, {
+            'Content-Type': 'application/json',
+            // Terrain does not move. The proxy already caches these for 30
+            // days on disk, but that disk is per-instance on a serverless
+            // host, so a shared cache in front is what actually stops the
+            // same point being looked up again on every cold start.
+            'Cache-Control': status === 200
+              ? 'public, max-age=3600, s-maxage=604800, stale-while-revalidate=604800'
+              : 'no-store',
+          });
           res.end(JSON.stringify(bodyObj));
         };
         try {
