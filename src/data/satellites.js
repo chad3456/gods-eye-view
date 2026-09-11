@@ -86,12 +86,73 @@ const CATALOG_GROUPS = [
   // the fleet. Non-Indian members (Landsat, Sentinel, …) classify through the
   // normal group path, so the group pays for itself either way.
   //
-  // OPTIONAL: unlike the five above, this group is not load-bearing. If the
-  // upstream name ever changes, `optional` keeps the failure silent — the
-  // catalog simply loses these satellites instead of the layer chip reporting
-  // a CelesTrak outage that has not happened.
-  { tag: 'resource', path: 'resource', optional: true },
+  // OPTIONAL and SELF-HEALING. The other five groups are names this app has
+  // always used and knows are good. This one was added later against an
+  // upstream that could not be reached from where it was written, so instead of
+  // betting the whole tier on one guess it carries CANDIDATES: the loader tries
+  // them in order and latches the first that actually returns TLEs. A wrong
+  // leading name then costs one wasted request per session rather than the
+  // entire Earth-observation tier, and `optional` keeps a total miss from
+  // reporting a CelesTrak outage that has not happened.
+  {
+    tag: 'resource',
+    path: 'resource',
+    candidates: ['resource', 'earth-resources', 'eo'],
+    optional: true,
+  },
 ];
+
+/**
+ * Upstream group names to try for one catalog group, best first.
+ *
+ * A name already proven this session is returned alone — there is no reason to
+ * re-probe a candidate that lost to it.
+ * @param {{path: string, candidates?: string[], resolvedPath?: string}} groupDef
+ * @returns {string[]}
+ */
+export function resolvedGroupPaths(groupDef) {
+  if (groupDef.resolvedPath) return [groupDef.resolvedPath];
+  if (!Array.isArray(groupDef.candidates) || !groupDef.candidates.length) return [groupDef.path];
+  // De-duped so a candidates list that repeats `path` does not double-probe.
+  return [...new Set([groupDef.path, ...groupDef.candidates])];
+}
+
+/**
+ * Latch the upstream name that actually served TLEs for this group.
+ *
+ * Only candidate-bearing groups latch: a single-name group has nothing to
+ * learn, and writing to it would be noise.
+ * @param {object} groupDef
+ * @param {string} path
+ */
+export function rememberGroupPath(groupDef, path) {
+  if (!Array.isArray(groupDef.candidates)) return;
+  if (groupDef.resolvedPath === path) return;
+  groupDef.resolvedPath = path;
+  if (path !== groupDef.path) {
+    console.info(`[Data:Satellites] group '${groupDef.tag}' resolved to CelesTrak GROUP=${path}`);
+  }
+}
+
+/**
+ * Which upstream group name each catalog group is actually using.
+ *
+ * Exists because one group's upstream name could not be verified where it was
+ * written: this is how an operator confirms, on their own deployment, whether
+ * the Earth-observation tier resolved and to what. Surfaced on
+ * `window.__godsEyeView.satelliteGroups()`.
+ * @returns {Array<{tag: string, requested: string, using: string, resolved: boolean}>}
+ */
+export function satelliteGroupResolution() {
+  return CATALOG_GROUPS.map((groupDef) => ({
+    tag: groupDef.tag,
+    requested: groupDef.path,
+    using: groupDef.resolvedPath || groupDef.path,
+    // False for a candidate group that has not yet had a successful fetch —
+    // the difference between "not tried" and "tried and failed".
+    resolved: Array.isArray(groupDef.candidates) ? Boolean(groupDef.resolvedPath) : true,
+  }));
+}
 
 // Dense-catalog mode (setParams({ catalog: 'dense' })): Starlink shell as
 // points-only extras — no labels, no detection-overlay participation, and a
@@ -1666,16 +1727,25 @@ const satellitesLayer = {
       // Load all core groups in parallel; a failed/empty group degrades
       // gracefully (parseTLE of an upstream error body yields []).
       const results = await Promise.all(CATALOG_GROUPS.map(async (groupDef) => {
-        try {
-          const res = await fetch(`/api/celestrak/${groupDef.path}`, { signal: updateSignal });
-          if (!res.ok) return { ...groupDef, entries: [], ok: false };
-          const entries = parseTLE(await res.text());
-          updateSignal.throwIfAborted();
-          return { ...groupDef, entries, ok: entries.length > 0 };
-        } catch (error) {
-          if (updateSignal.aborted || error?.name === 'AbortError') throw error;
-          return { ...groupDef, entries: [], ok: false };
+        // Most groups have one name. A group with `candidates` is tried in
+        // order until one returns TLEs, and the winner is remembered on the
+        // definition so later refreshes go straight to it.
+        for (const path of resolvedGroupPaths(groupDef)) {
+          try {
+            const res = await fetch(`/api/celestrak/${path}`, { signal: updateSignal });
+            if (!res.ok) continue;
+            const entries = parseTLE(await res.text());
+            updateSignal.throwIfAborted();
+            if (!entries.length) continue;
+            rememberGroupPath(groupDef, path);
+            return { ...groupDef, path, entries, ok: true };
+          } catch (error) {
+            if (updateSignal.aborted || error?.name === 'AbortError') throw error;
+            // Try the next candidate; a transport failure on one name says
+            // nothing about the others.
+          }
         }
+        return { ...groupDef, entries: [], ok: false };
       }));
       updateSignal.throwIfAborted();
 

@@ -5,7 +5,7 @@ import { DataLayerManager } from './data/manager.js';
 import flightsLayer from './data/flights.js';
 import militaryFlightsLayer from './data/militaryFlights.js';
 import earthquakesLayer from './data/earthquakes.js';
-import satellitesLayer from './data/satellites.js';
+import satellitesLayer, { satelliteGroupResolution } from './data/satellites.js';
 import rocketLaunchesLayer from './data/rocketLaunches.js';
 import trafficLayer from './data/traffic.js';
 import cctvLayer from './data/cctv.js';
@@ -336,6 +336,10 @@ async function init() {
       cockpitCloudEffects,
       getRenderGovernorDiagnostics,
       requestRender: governorRequestRender,
+      // Which CelesTrak group name each satellite tier resolved to. One of
+      // them is probed rather than known, so this is how it gets confirmed on
+      // a live deployment.
+      satelliteGroups: satelliteGroupResolution,
     };
     window.__godsEyeView.voiceCommands = initGevVoiceCommands({ viewer, styleManager, dataManager, sceneDirector, annotations });
 

@@ -20,6 +20,7 @@
  *  14. Rocket launches — recent Launch Library 2 mission metadata
  *  15. Radio Browser — public-domain station directory and click counting
  *  16. Geocode — Google Geocoding when keyed, OSM Nominatim otherwise
+ *  17. Health  — one-request reachability report for every upstream above
  *
  * This module deliberately imports NOTHING from Vite. The plugin wrapper is
  * just a container for `configureServer`, so the same middlewares can be
@@ -8114,6 +8115,267 @@ function geocodeProxy() {
 }
 
 
+
+// ---------------------------------------------------------------------------
+// Upstream health probe
+// ---------------------------------------------------------------------------
+//
+// Every data layer in this app depends on a third-party feed, and when one goes
+// quiet the symptom is an empty layer — indistinguishable from "nothing is
+// happening there right now". Diagnosing that meant opening devtools, finding
+// the failing request, and knowing which upstream it stood for.
+//
+// This endpoint collapses that into one request. It probes each upstream the
+// deployment actually uses and reports, per service, whether it answered. It is
+// how you tell "CelesTrak is throttling us" apart from "the satellite layer is
+// broken", and it is the only honest way to confirm a feed from a machine that
+// cannot reach the internet itself.
+//
+// Deliberately NOT a liveness check for the app: it reports the health of
+// things this app does not control, so a red row here is information, not an
+// alarm to page on.
+const HEALTH_TIMEOUT_MS = 8000;
+const HEALTH_CACHE_MS = 30_000;
+const HEALTH_UA = 'gods-eye-view-health/1.0 (+https://github.com/bilawalsidhu/gods-eye-view)';
+
+/**
+ * Upstreams to probe.
+ *
+ * `probe` is a URL chosen to be the CHEAPEST request that still proves the
+ * service would serve real data — a status endpoint, a single tile, one row.
+ * Probing the same bulk feed the app fetches would make this endpoint itself an
+ * abuse of the upstream.
+ *
+ * `needs` names the env var that upgrades or enables the service, and
+ * `keyless` says whether the app still works without it — so the report
+ * distinguishes "misconfigured" from "works, would work better with a key".
+ */
+export const HEALTH_TARGETS = Object.freeze([
+  {
+    id: 'celestrak', label: 'Satellites (CelesTrak)', layer: 'satellites', keyless: true,
+    probe: 'https://celestrak.org/NORAD/elements/gp.php?GROUP=stations&FORMAT=tle',
+    expect: 'tle',
+  },
+  {
+    id: 'opensky', label: 'Flights (OpenSky)', layer: 'flights', keyless: true,
+    needs: 'OPENSKY_CLIENT_ID', needsEffect: 'more polling credits',
+    probe: 'https://opensky-network.org/api/states/all?lamin=30.2&lomin=-97.8&lamax=30.4&lomax=-97.6',
+    expect: 'json',
+  },
+  {
+    id: 'adsblol', label: 'Military flights (adsb.lol)', layer: 'military', keyless: true,
+    probe: 'https://api.adsb.lol/v2/mil', expect: 'json',
+  },
+  {
+    id: 'usgs', label: 'Earthquakes (USGS)', layer: 'earthquakes', keyless: true,
+    probe: 'https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/significant_month.geojson',
+    expect: 'json',
+  },
+  {
+    id: 'firms', label: 'Active fires (NASA FIRMS)', layer: 'local-firms', keyless: true,
+    needs: 'FIRMS_MAP_KEY', needsEffect: 'faster refresh + quota readout',
+    probe: 'https://firms.modaps.eosdis.nasa.gov/data/active_fire/noaa-20-viirs-c2/csv/J1_VIIRS_C2_Global_24h.csv',
+    expect: 'any', method: 'HEAD',
+  },
+  {
+    id: 'launches', label: 'Space missions (Launch Library 2)', layer: 'rocket-launches', keyless: true,
+    needs: 'LL2_API_TOKEN', needsEffect: 'higher request allowance',
+    probe: 'https://ll.thespacedevs.com/2.2.0/launch/upcoming/?limit=1', expect: 'json',
+  },
+  {
+    id: 'overpass', label: 'OSM features (Overpass)', layer: 'military-installations', keyless: true,
+    probe: 'https://overpass-api.de/api/status', expect: 'any',
+  },
+  {
+    id: 'nominatim', label: 'Geocoding (Nominatim)', layer: 'search', keyless: true,
+    needs: 'GOOGLE_MAPS_API_KEY', needsEffect: 'Google geocoding instead',
+    probe: 'https://nominatim.openstreetmap.org/search?q=austin&format=json&limit=1', expect: 'json',
+  },
+  {
+    id: 'radio', label: 'Radio (Radio Browser)', layer: 'radio', keyless: true,
+    probe: 'https://de1.api.radio-browser.info/json/stats', expect: 'json',
+  },
+  {
+    id: 'openmeteo', label: 'Weather (Open-Meteo)', layer: 'weather-effects', keyless: true,
+    probe: 'https://api.open-meteo.com/v1/forecast?latitude=30.27&longitude=-97.74&current=temperature_2m',
+    expect: 'json',
+  },
+  {
+    id: 'terrain', label: 'Terrain (Re:Earth)', layer: 'basemap', keyless: true,
+    probe: 'https://terrain.reearth.land/cesium-mesh/ellipsoid/layer.json', expect: 'json',
+  },
+  {
+    id: 'esri', label: 'Basemap imagery (Esri)', layer: 'basemap', keyless: true,
+    needs: 'GOOGLE_MAPS_API_KEY', needsEffect: 'photorealistic 3D tiles instead',
+    probe: 'https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/3/3/4',
+    expect: 'any', method: 'HEAD',
+  },
+  {
+    id: 'adsbdb', label: 'Aircraft enrichment (adsbdb)', layer: 'flights', keyless: true,
+    probe: 'https://api.adsbdb.com/v0/aircraft/A835AF', expect: 'json',
+  },
+]);
+
+/**
+ * Classify one probe result.
+ *
+ * `ok` means the upstream served something the app could use. The distinction
+ * that matters operationally is between a REFUSAL and an OUTAGE: 401/403/429
+ * mean the service is up and declining us (key, quota, throttle — usually
+ * actionable), while a timeout or 5xx means the service itself is down
+ * (usually just wait).
+ * @param {{status: number|null, body: string, error: string|null, expect: string}} result
+ * @returns {{ok: boolean, state: string, detail: string}}
+ */
+export function classifyHealthProbe({ status, body, error, expect }) {
+  if (error) {
+    return {
+      ok: false,
+      state: error === 'timeout' ? 'timeout' : 'unreachable',
+      detail: error,
+    };
+  }
+  if (status === 401 || status === 403) {
+    return { ok: false, state: 'refused', detail: `HTTP ${status} — key, referrer or IP rejected` };
+  }
+  if (status === 429) {
+    return { ok: false, state: 'throttled', detail: 'HTTP 429 — rate limited' };
+  }
+  if (status >= 500) {
+    return { ok: false, state: 'upstream-down', detail: `HTTP ${status}` };
+  }
+  if (status >= 400) {
+    return { ok: false, state: 'rejected', detail: `HTTP ${status}` };
+  }
+
+  // 2xx/3xx: confirm the BODY is what the app parses, not an error page served
+  // with a 200 — which several of these upstreams do under load.
+  if (expect === 'tle' && !/^1 /m.test(body)) {
+    return { ok: false, state: 'bad-payload', detail: 'no TLE lines in a 200 response' };
+  }
+  if (expect === 'json') {
+    try {
+      JSON.parse(body);
+    } catch {
+      return { ok: false, state: 'bad-payload', detail: 'not JSON in a 200 response' };
+    }
+  }
+  return { ok: true, state: 'ok', detail: `HTTP ${status}` };
+}
+
+/**
+ * Roll per-service results into one verdict.
+ *
+ * `degraded` rather than `down` whenever anything still works: this app is a
+ * mosaic of independent feeds and losing one costs one layer, not the app.
+ * @param {Array<{ok: boolean}>} services
+ * @returns {'ok'|'degraded'|'down'}
+ */
+export function rollUpHealth(services) {
+  const total = services.length;
+  const healthy = services.filter((service) => service.ok).length;
+  if (!total) return 'down';
+  if (healthy === total) return 'ok';
+  return healthy === 0 ? 'down' : 'degraded';
+}
+
+function healthProxy() {
+  /** @type {?{at: number, body: object}} */
+  let cache = null;
+  /** @type {?Promise<object>} */
+  let inflight = null;
+
+  async function probeOne(target) {
+    const started = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), HEALTH_TIMEOUT_MS);
+    let status = null;
+    let body = '';
+    let error = null;
+    try {
+      const response = await fetch(target.probe, {
+        method: target.method || 'GET',
+        headers: { 'User-Agent': HEALTH_UA, Accept: '*/*' },
+        signal: controller.signal,
+      });
+      status = response.status;
+      // Read only enough to tell a real payload from an error page; several of
+      // these feeds are tens of megabytes and this endpoint must stay cheap.
+      if ((target.method || 'GET') !== 'HEAD') {
+        body = (await response.text()).slice(0, 2048);
+      }
+    } catch (err) {
+      error = err?.name === 'AbortError' || err?.name === 'TimeoutError' ? 'timeout' : (err?.message || 'fetch failed');
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const verdict = classifyHealthProbe({ status, body, error, expect: target.expect });
+    const configured = target.needs ? Boolean(String(process.env[target.needs] || '').trim()) : null;
+    return {
+      id: target.id,
+      label: target.label,
+      layer: target.layer,
+      ...verdict,
+      ms: Date.now() - started,
+      keyless: target.keyless,
+      // Only meaningful for services with an optional key.
+      ...(target.needs ? { optionalKey: target.needs, optionalKeySet: configured, optionalKeyBuys: target.needsEffect } : {}),
+    };
+  }
+
+  async function probeAll() {
+    // Parallel: this is a diagnostic a human is waiting on, and one probe per
+    // upstream is a rounding error against what the app itself sends.
+    const services = await Promise.all(HEALTH_TARGETS.map(probeOne));
+    return {
+      status: rollUpHealth(services),
+      checkedAt: new Date().toISOString(),
+      services,
+      summary: {
+        ok: services.filter((service) => service.ok).length,
+        total: services.length,
+      },
+    };
+  }
+
+  return {
+    name: 'health-proxy',
+    configureServer(server) {
+      server.middlewares.use('/api/health', async (req, res) => {
+        const send = (status, body) => {
+          if (res.headersSent) return;
+          res.writeHead(status, {
+            'Content-Type': 'application/json; charset=utf-8',
+            // Short shared cache: a refresh-mashing operator must not turn a
+            // diagnostic into its own load against thirteen upstreams.
+            'Cache-Control': `public, max-age=${HEALTH_CACHE_MS / 1000}, s-maxage=${HEALTH_CACHE_MS / 1000}`,
+          });
+          res.end(JSON.stringify(body, null, 2));
+        };
+
+        try {
+          if (cache && Date.now() - cache.at < HEALTH_CACHE_MS) {
+            send(200, { ...cache.body, cached: true });
+            return;
+          }
+          if (!inflight) {
+            inflight = probeAll()
+              .then((body) => {
+                cache = { at: Date.now(), body };
+                return body;
+              })
+              .finally(() => { inflight = null; });
+          }
+          send(200, { ...(await inflight), cached: false });
+        } catch (error) {
+          send(500, { status: 'down', error: error?.message || 'health probe failed', services: [] });
+        }
+      });
+    },
+  };
+}
+
 /**
  * Every proxy plugin, in the order vite.config.js registers them.
  *
@@ -8143,6 +8405,7 @@ export const GEV_PROXY_PLUGIN_FACTORIES = Object.freeze([
   openAiRealtimeProxy,
   googlePlacesContextProxy,
   geocodeProxy,
+  healthProxy,
 ]);
 
 /** Instantiate the full proxy plugin set. */
